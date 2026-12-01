@@ -1,0 +1,9 @@
+{
+  "sigma_mm": 2.0,
+  "patch_px": 8,
+  "dropout": 0.08,
+  "outlier": 0.04,
+  "outlier_offset_mm": 35,
+  "tube_dropout": 0.20,
+  "tube_offset_mm": 30
+}

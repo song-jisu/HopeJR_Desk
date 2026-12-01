@@ -1,0 +1,289 @@
+{
+  "_note": "Link inertial parameters fitted from the sweep runs. tau_g is linear in (mass, first moment), so these explain every joint at every pose -- unlike the per-joint curves in gravity_model.json. 'determined' is how much the DATA fixed each parameter (1 = data, 0 = the ridge prior); a low value means the data was silent, not that the value is zero.",
+  "ridge": 0.001,
+  "equations": 742,
+  "runs": [
+    "elbow_base_newpose",
+    "elbow_baseline_none",
+    "elbow_flex_none_20260907_152946",
+    "elbow_none_load",
+    "elbow_wide",
+    "shoulder_pitch_ktauA15",
+    "shoulder_pitch_ktauA30",
+    "shoulder_pitch_ktauA50",
+    "shoulder_pitch_ktauA75",
+    "shoulder_pitch_ktauA90",
+    "shoulder_pitch_ktauB15",
+    "shoulder_pitch_ktauB30",
+    "shoulder_pitch_ktauB50",
+    "shoulder_pitch_ktauB75",
+    "shoulder_pitch_ktauB90",
+    "shoulder_pitch_ktauC90",
+    "shoulder_pitch_probe15",
+    "shoulder_pitch_probe30",
+    "shoulder_pitch_probe50",
+    "shoulder_pitch_probe75",
+    "shoulder_pitch_probe90",
+    "shoulder_roll_probe15",
+    "shoulder_roll_probe30",
+    "shoulder_roll_probe50",
+    "shoulder_roll_probe75",
+    "shoulder_roll_probe90",
+    "shoulder_yaw_folded15",
+    "shoulder_yaw_folded30",
+    "shoulder_yaw_folded50",
+    "shoulder_yaw_probe15",
+    "shoulder_yaw_probe30",
+    "shoulder_yaw_probe50",
+    "wrist_pitch_none",
+    "wrist_roll_none",
+    "wrist_yaw_none"
+  ],
+  "residual_rms_N_m": 0.15266,
+  "k_tau_N_m_per_count": {
+    "shoulder_pitch": 0.02398,
+    "shoulder_yaw": 0.00917,
+    "shoulder_roll": 0.00917,
+    "elbow_flex": 0.00917,
+    "wrist_roll": 0.00917,
+    "wrist_yaw": 0.00917,
+    "wrist_pitch": 0.00917
+  },
+  "friction_N_m": {
+    "shoulder_pitch": 0.9112,
+    "shoulder_yaw": 0.3385,
+    "shoulder_roll": 0.2934,
+    "elbow_flex": 0.669,
+    "wrist_roll": 0.1151,
+    "wrist_yaw": 0.322,
+    "wrist_pitch": 0.1635
+  },
+  "friction_model": {
+    "shoulder_pitch": {
+      "a": 0.3389,
+      "b": 0.3152,
+      "r2": 0.856,
+      "n": 341,
+      "slope": "own",
+      "rms": 0.1659,
+      "used": true
+    },
+    "shoulder_yaw": {
+      "a": 0.0728,
+      "b": 0.4161,
+      "r2": 0.949,
+      "n": 74,
+      "slope": "own",
+      "rms": 0.0529,
+      "used": true
+    },
+    "shoulder_roll": {
+      "a": 0.2815,
+      "b": 0.4161,
+      "r2": 0.227,
+      "n": 109,
+      "slope": "pooled",
+      "rms": 0.0484,
+      "used": true
+    },
+    "elbow_flex": {
+      "a": 0.182,
+      "b": 0.5879,
+      "r2": 0.852,
+      "n": 104,
+      "slope": "own",
+      "rms": 0.1433,
+      "used": true
+    },
+    "wrist_roll": {
+      "a": 0.0961,
+      "b": 0.4161,
+      "r2": 0.057,
+      "n": 39,
+      "slope": "pooled",
+      "rms": 0.031,
+      "used": true
+    },
+    "wrist_yaw": {
+      "a": 0.2922,
+      "b": 0.4161,
+      "r2": 0.041,
+      "n": 37,
+      "slope": "pooled",
+      "rms": 0.0381,
+      "used": true
+    },
+    "wrist_pitch": {
+      "a": 0.1135,
+      "b": 0.3672,
+      "r2": 0.633,
+      "n": 38,
+      "slope": "own",
+      "rms": 0.0278,
+      "used": true
+    }
+  },
+  "model_error_N_m": {
+    "shoulder_pitch": 0.1804,
+    "shoulder_yaw": 0.1362,
+    "shoulder_roll": 0.0531,
+    "elbow_flex": 0.2805,
+    "wrist_roll": 0.0739,
+    "wrist_yaw": 0.547,
+    "wrist_pitch": 0.1256
+  },
+  "_model_error_note": "Leave-one-run-out rms of the gravity prediction, per joint. This is what an admittance deadband should be sized from once the resting value is tared out: the tare removes the friction holding gravity, and what is left over a motion is the model's own error. Sizing the band from friction instead gave the best-modelled joint the widest band.",
+  "_friction_note": "friction = a + b*|tau_g| where `used`, else the constant in friction_N_m. Gear friction rides on the transmitted load, so a single number is too big at a light pose and too small at a heavy one. Entries with used=false had no leverage on b (their gravity barely varies over the sweeps) and returned noise, including negative slopes.",
+  "rank": 14,
+  "_rank_note": "Gravity torque sees only 14 of the 28 parameters -- two per joint -- and that deficiency is STRUCTURAL: the other 14 directions produce no torque at ANY pose (verified to 2e-14 over 4000 random poses). So individual link masses are NOT recoverable from this data at any amount of sweeping, while tau_g itself is fully determined everywhere. The masses below are one arbitrary point in that null space, not measurements.",
+  "bodies": [
+    "shoulder_yaw_link",
+    "shoulder_roll_link",
+    "upper_elbow",
+    "lower_elbow",
+    "forearm",
+    "hand_base_link",
+    "hand_hand"
+  ],
+  "links": {
+    "shoulder_yaw_link": {
+      "mass": 0.0,
+      "first_moment": [
+        -0.030725,
+        -0.0,
+        -0.169072
+      ],
+      "com": null,
+      "determined": {
+        "mass": 0.0,
+        "first_moment": [
+          0.5,
+          0.0,
+          1.0
+        ]
+      }
+    },
+    "shoulder_roll_link": {
+      "mass": 0.0,
+      "first_moment": [
+        -0.030725,
+        -0.070515,
+        -0.015006
+      ],
+      "com": null,
+      "determined": {
+        "mass": 0.0,
+        "first_moment": [
+          0.5,
+          0.999,
+          0.212
+        ]
+      }
+    },
+    "upper_elbow": {
+      "mass": -0.16975,
+      "first_moment": [
+        0.118007,
+        -0.007097,
+        -0.015006
+      ],
+      "com": [
+        -0.69516,
+        0.04181,
+        0.0884
+      ],
+      "determined": {
+        "mass": 0.212,
+        "first_moment": [
+          0.965,
+          0.499,
+          0.212
+        ]
+      }
+    },
+    "lower_elbow": {
+      "mass": 0.02136,
+      "first_moment": [
+        -0.103271,
+        -0.007097,
+        -0.339349
+      ],
+      "com": [
+        -4.83409,
+        -0.33222,
+        -15.88495
+      ],
+      "determined": {
+        "mass": 0.2,
+        "first_moment": [
+          0.412,
+          0.499,
+          0.991
+        ]
+      }
+    },
+    "forearm": {
+      "mass": -0.11205,
+      "first_moment": [
+        -0.103271,
+        0.250356,
+        0.107772
+      ],
+      "com": [
+        0.92164,
+        -2.23431,
+        -0.96181
+      ],
+      "determined": {
+        "mass": 0.127,
+        "first_moment": [
+          0.412,
+          0.992,
+          0.499
+        ]
+      }
+    },
+    "hand_base_link": {
+      "mass": -0.15774,
+      "first_moment": [
+        0.040762,
+        -0.001974,
+        0.107772
+      ],
+      "com": [
+        -0.25841,
+        0.01251,
+        -0.68321
+      ],
+      "determined": {
+        "mass": 0.134,
+        "first_moment": [
+          0.992,
+          0.5,
+          0.499
+        ]
+      }
+    },
+    "hand_hand": {
+      "mass": -0.12223,
+      "first_moment": [
+        -0.017742,
+        -0.001974,
+        0.048082
+      ],
+      "com": [
+        0.14515,
+        0.01615,
+        -0.39336
+      ],
+      "determined": {
+        "mass": 0.119,
+        "first_moment": [
+          1.0,
+          0.5,
+          1.0
+        ]
+      }
+    }
+  }
+}

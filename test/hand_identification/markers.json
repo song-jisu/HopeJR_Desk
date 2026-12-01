@@ -1,0 +1,8 @@
+{
+  "markers_mm": {"20": 26, "21": 16, "22": 14, "23": 12},
+  "reference_marker": 20,
+  "joints": {
+    "pip": {"parent": 21, "child": 22, "axis": [1, 0, 0]},
+    "dip": {"parent": 22, "child": 23, "axis": [1, 0, 0]}
+  }
+}
