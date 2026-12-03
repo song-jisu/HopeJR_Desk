@@ -8,11 +8,12 @@ The goal is to let a researcher run most experiments —
 monitoring, control, teaching, grasping, dataset recording — **from a browser,
 without editing code**.
 
-> Status: **MVP**. Working today — Dashboard, Robot Control, Hand Control,
-> Configuration, Logs — driven by a live telemetry stream, over either a **mock
-> simulator** (no robot needed) or the **real robot via ROS2**. Teaching, Task
-> Editor, and Dataset Recording are scaffolded in the plan and API shape but not
-> yet implemented (see [Roadmap](#roadmap)).
+See the [Korean user and research documentation](docs/README.md) for the current tabs, controls, equations, and validation scope.
+
+> The current source includes Dashboard, Robot Control, Hand Control, Teaching,
+> Admittance, Calibration, Configuration, Logs, and the RGB-D hand experiment.
+> Use mock mode for a hardware-free check or Serial mode for live feedback and
+> physical experiments. ROS2 is also available as a separate connection path.
 
 ---
 
@@ -22,6 +23,13 @@ From a Git checkout or the registration source archive, follow the
 [installation and verification instructions](registration/README.md).
 They cover the Python environment, frontend build, local robot descriptions,
 and the camera-to-replay workflow.
+
+To get the source from Git:
+
+```bash
+git clone https://github.com/song-jisu/HopeJR_Desk
+cd HopeJR_Desk
+```
 
 Use the [submission manifest](registration/submission-files.txt) to assemble
 the source archive. The [browser license notices](frontend/public/THIRD_PARTY_NOTICES.txt)
@@ -139,7 +147,7 @@ terms before copying or serving it.
 
 ## Features
 
-Mapped to [`PLAN.md`](PLAN.md). ✅ implemented · 🟡 partial · ⬜ planned.
+The [current tab documentation](docs/README.md) covers the implemented controls.
 
 ### ✅ Dashboard (PLAN §3, §9)
 Live robot state over WebSocket (~20 Hz): connection, servo on/off, e-stop,
@@ -165,30 +173,76 @@ per-joint jog (normalized −100..100), servo reboot, servo scan (id/model/onlin
 hand while positions record. Simple, but heavy joints sag the moment torque
 drops, so the arm has to be supported.
 
-**Admittance** (`/api/admittance`) keeps the servos **powered**: the arm holds
-itself up and moves when you push it. There is no force sensor — the push is
-recovered from the identified gravity model:
+**Admittance** (`/api/admittance`) keeps the servos powered. It saves the
+measured start pose and follows a detected push. Release your hand while
+guiding remains active to let the arm return. **Stop** ends the session and
+holds the current position when feedback and arm power are available.
 
 ```
 tau_drive = k_tau * Present_Load          measured, the servo's own signed drive effort
-tau_g     = A cos(th) + B sin(th)         predicted, from backend/identification/
-tau_ext   = tau_g - tau_drive             what is left: your hand
+tau_g     = gravity torque predicted from the identified arm model
+residual  = tau_g - tau_drive
+push      = closest-to-zero difference between the unloaded residual interval and residual
+M x'' + D x' = push       during detected contact
+M x'' + D x' + K x = 0   after confirmed release
+q_goal = q_ref + x
 ```
 
-`tau_ext` then drives a per-joint second-order admittance
-(`M v' + D v = tau_ext`, goal `+= v dt`). Gains are **multipliers on per-joint
-values derived from each joint's own identified friction**, since shoulder_pitch
-and wrist_roll cannot share one absolute gain. The deadband is that friction:
-below it a residual is indistinguishable from the joint's own stiction, and
-integrating it is what makes an arm drift by itself.
+The corrected residual uses an initial stationary baseline and a directional
+friction estimate during motion. The part of the stationary baseline beyond
+the friction estimate carries into the moving baseline as a model offset.
+The friction model uses the unloaded support effort inferred from that baseline
+and the gravity prediction at the current pose.
+The unloaded interval also includes the starting measured support load where
+there are no nearby recordings. Guiding uses the part of the push estimate
+past the contact threshold. The Push readout uses the corrected estimate
+when a measured baseline is available.
+Contact and release require fresh samples and
+use separate thresholds with 0.12 s entry and 0.30 s release dwell times.
+Startup tare checks position spread and drift, servo target and load over a
+0.45 s window of fresh samples. The Admittance page shows which joints are
+still settling. If the window stays unstable for 8 s, the stop reason names
+those joints.
+The baseline adapts only during a quiet hold close to the reference pose.
+Tracking error can corroborate a push at a stationary goal when **Deflection
+gain** is enabled. The torque input comes from the corrected load residual.
+
+The virtual displacement and velocity are integrated in rad and rad/s in the
+raw encoder direction. The controller converts to normalized units at its
+position-command boundary. Use **Return stiffness** to adjust the virtual
+spring that activates after release. A new push pauses the return during
+contact confirmation. The status endpoint reports the reference, reference error, spring
+torque, per-joint contact state, sample timestamps and active limits.
+For serial admittance, the arm position and signed load are read back to back.
+The load retains its paired encoder pose even after the live position updates.
+The Monitor residual tooltip shows the stationary residual and motion
+correction computed from that same load observation.
+After an overload stop, **Load at stop** shows the final sample. The status API
+retains recent load, pose and correction samples for that joint until the next session.
+
+#### Unloaded pose calibration
+
+With Servo ON and guiding stopped, position the arm in **Robot Control**. Take
+your hands off the arm and use **Admittance → 무외력 자세 기록 → 현재 자세 기록**.
+The recorder reads at least 1.5 s of fresh, steady position, goal and load
+feedback. Repeat in three to five reachable poses spanning the intended test
+area, with the same tool or payload.
+
+The saved neighborhoods supply the unloaded residual center and its measured
+spread. Start Monitor or guiding near a recorded pose for the session tare to
+align with that data. The control and gray torque band use the same resulting
+threshold, and outside measured neighborhoods the session tare is used. The
+moving friction model stays active during motion. The checkbox **자세별 기준 사용**
+controls use of the saved measurements. Records are local to
+`backend/identification/admittance_unloaded.json`.
 
 **The friction is not a constant.** In a geared servo it rides on the normal
 forces in the gear train, so it scales with the torque being transmitted: the
 same `shoulder_pitch` measures 0.48 N·m swept near its gravity zero crossing and
 1.26 across its full arc. A single median is wrong at both ends — too wide at a
 light pose (a real push goes unanswered) and too narrow at a heavy one (the
-joint creeps on its own). Both were seen on the arm. So the deadband is
-`a + b·|tau_g(q)|`, fitted per joint, and it breathes with the pose:
+joint creeps on its own). Both were seen on the arm. The friction model
+`a + b·|tau_g(q)|` is fitted per joint and evaluated at the current pose:
 
 | held-out run | measured | `a + b·|τ_g|` | single constant |
 |---|---|---|---|
@@ -251,9 +305,10 @@ lead the *measured* position by more than `max_lead`), the **speed cap**, an
 **abort** on sustained extreme `tau_ext`, and **Monitor mode** (`dry_run`) which
 publishes every number and commands nothing.
 
-> **Start in Monitor.** Push each joint and check `tau_ext` goes *positive* when
-> you push it toward a higher position value. If every joint reads backwards,
-> flip `direction` to `-1`. Only then enable motion.
+> **Start in Monitor.** Keep the arm still and unloaded until taring finishes.
+> Check the contact and release states with a small push. The residual sign
+> follows increasing raw encoder angle, with each servo's drive mode used for
+> conversion to slider direction.
 
 `tau_ext` also rides in every telemetry snapshot (`external_torque`), session or
 not, so the Admittance page's torque readout is live before anything is started.

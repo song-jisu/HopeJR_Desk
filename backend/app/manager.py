@@ -109,6 +109,7 @@ class RobotManager:
         self._task = asyncio.create_task(self._loop())
 
     async def stop(self) -> None:
+        await self.admittance.shutdown()
         if self._task:
             self._task.cancel()
         self.backend.stop()

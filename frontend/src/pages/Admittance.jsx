@@ -2,14 +2,18 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Card } from '../components.jsx'
 import { api } from '../api.js'
 
-// Admittance hand-guiding: the servos stay POWERED and the arm follows a push.
-// The push is not measured by a sensor — it is what the identified gravity model
-// (backend/identification/gravity_model.json) says is left over in the servo's
-// own drive effort. See backend/app/admittance.py for the derivation.
-//
-// The page is deliberately monitor-first: tau_ext is live with no session at
-// all, so the sign convention can be checked against a real hand before any
-// motion is enabled.
+const phaseLabels = { taring: 'Taring', holding: 'At reference', contact: 'External push', returning: 'Returning' }
+
+function residualDetails(sample) {
+  if (sample?.motion_correction == null) return undefined
+  return [
+    `Load sample position ${sample.position.toFixed(2)}`,
+    `Stationary residual ${sample.stationary_residual.toFixed(3)} N·m`,
+    `Moving baseline ${sample.moving_residual_center?.toFixed(3) ?? '—'} N·m`,
+    `Estimated friction ${sample.kinetic_friction?.toFixed(3) ?? '—'} N·m`,
+    `Applied baseline correction ${sample.motion_correction.toFixed(3)} N·m`,
+  ].join('\n')
+}
 
 // Torque bar, centred on zero: left = pushing toward -, right = toward +.
 // The deadband is drawn as a band, because "is my push bigger than the friction
@@ -19,18 +23,19 @@ function TorqueBar({ tau, dead, full }) {
   const span = Math.max(full || 0, Math.abs(tau) * 1.15, dead * 2.2, 0.05)
   const pct = (v) => 50 + (v / span) * 50
   const over = Math.abs(tau) > dead
+  const edge = Math.sign(tau) * dead
   return (
     <div style={{ position: 'relative', height: 16, background: 'var(--panel-2)', borderRadius: 4 }}>
       <span style={{
         position: 'absolute', left: `${pct(-dead)}%`, width: `${(2 * dead / span) * 50}%`,
         top: 0, bottom: 0, background: 'var(--border)', borderRadius: 2,
       }} />
-      <span style={{
+      {over && <span style={{
         position: 'absolute', top: 3, bottom: 3, borderRadius: 2,
-        left: `${Math.min(pct(0), pct(tau))}%`,
-        width: `${Math.abs(tau / span) * 50}%`,
-        background: over ? 'var(--accent-2)' : 'var(--muted)',
-      }} />
+        left: `${Math.min(pct(edge), pct(tau))}%`,
+        width: `${(Math.abs(tau) - dead) / span * 50}%`,
+        background: 'var(--accent-2)',
+      }} />}
       <span style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 1, background: 'var(--text)', opacity: 0.35 }} />
     </div>
   )
@@ -51,6 +56,7 @@ export default function Admittance({ snap }) {
   const [st, setSt] = useState(null)
   const [cfg, setCfg] = useState(null)
   const [msg, setMsg] = useState('')
+  const [capturing, setCapturing] = useState(false)
   const timer = useRef()
 
   const poll = () => api.admStatus().then(s => {
@@ -64,7 +70,14 @@ export default function Admittance({ snap }) {
   const note = (m) => { setMsg(m); setTimeout(() => setMsg(''), 4000) }
   const push = async (next) => {
     setCfg(next)
-    try { await api.admConfig(next) } catch { /* the poll will show the truth */ }
+    try {
+      const response = await api.admConfig(next)
+      if (!response.ok) throw new Error(response.message)
+    } catch (error) {
+      setErr(error.message)
+      const status = await api.admStatus().catch(() => null)
+      if (status) setCfg(status.config)
+    }
   }
   const set = (k) => (v) => push({ ...cfg, [k]: v })
   const toggleJoint = (name, on) => {
@@ -79,17 +92,26 @@ export default function Admittance({ snap }) {
   const [err, setErr] = useState('')
   const attempt = async (fn) => {
     setErr('')
-    try { const r = await fn(); note(r.message || 'ok'); }
+    try {
+      const r = await fn()
+      if (r.ok === false) throw new Error(r.message)
+      note(r.message || 'ok')
+    }
     catch (e) { setErr(String(e.message || e)) }
     poll()
   }
   const start = (dry_run, record = false) => attempt(() => api.admStart(dry_run, record))
   const stop = () => attempt(() => api.admStop())
+  const capture = async () => {
+    setCapturing(true)
+    try { await attempt(() => api.admCaptureUnloaded()) }
+    finally { setCapturing(false) }
+  }
   // Enabling here stiffens the arm at wherever it is now — the serial backend
   // holds the present pose rather than the last goal, so it does not jump.
   const enableServos = () => attempt(async () => {
-    await api.enable()
-    return { message: 'Servos on — the arm now holds this pose.' }
+    const result = await api.enable()
+    return result.ok ? { ...result, message: 'Servos on — the arm now holds this pose.' } : result
   })
 
   if (!st || !cfg) return <p className="page-sub">Loading…</p>
@@ -103,14 +125,19 @@ export default function Admittance({ snap }) {
   </Card>
 
   const active = st.active
+  const pushReadoutReady = active && snap?.status?.servo_enabled
   const guiding = active && !st.dry_run
+  const overloadSample = st.last_overload?.samples?.at(-1)
   const noModel = st.joints.filter(j => !j.model).map(j => j.name)
   const warned = st.joints.filter(j => j.pose_warn && j.enabled).map(j => j.name)
+  const baseline = st.unloaded_baseline
+  const baselineBusy = capturing || baseline?.busy
+  const baselineInUse = st.joints.some(j => j.pose_baseline_weight > 0)
 
   // Why a session cannot be started, in the operator's terms. Monitor is gated
   // on servo power exactly like guiding is, and that surprises people: it looks
   // like a read-only view. It is not — a limp servo spends no drive effort, so
-  // Present_Load reads a flat 0 and tau_ext collapses onto tau_gravity. Pushing
+  // Present_Load reads a flat 0 and the gravity term dominates the residual. Pushing
   // the arm would move the needle not at all, which is the one thing Monitor
   // exists to show. So say so, and put the fix next to the message.
   const blocked =
@@ -121,28 +148,19 @@ export default function Admittance({ snap }) {
         + 'drive effort, and a limp servo spends none — every joint would read as pure '
         + 'gravity and pushing the arm would change nothing.'
     : null
-  const stEnabled = !blocked
+  const stEnabled = !blocked && !baselineBusy
 
   return (
     <>
       <Card title="Admittance Hand-Guiding" style={{ marginBottom: 14 }}>
         <div className="help" style={{ marginBottom: 10 }}>
-          Servos stay <b>powered</b>. The arm holds itself up, and moves when you push it —
-          no force sensor: the identified gravity model predicts how much drive effort
-          holding this pose should take, and whatever the servo is spending <i>beyond</i> that
-          is you. (Torque-off backdriving is the <b>Teaching</b> page instead.)
+          The arm follows a detected push and returns to the measured pose saved at the start
+          of guiding once you release it. <b>Stop</b> ends guiding and holds the current pose.
         </div>
         <div className="help" style={{ marginBottom: 10 }}>
-          <b>Start in Monitor.</b> It computes and publishes everything and commands nothing.
-          Two channels detect a push: <b>τ ext</b> (the servo's drive, minus what gravity explains)
-          and <b>defl</b> (how far the joint has been shoved off its goal). Both carry a large
-          resting value that is <i>not</i> a hand — at rest the servo spends nothing, so τ ext is
-          the whole of τ gravity, and a loaded joint sags off its goal. <b>Auto-tare</b> learns
-          those while the joint is idle and subtracts them, which is the only thing that lets the
-          band be narrow: a better gravity model makes the resting phantom <i>correct</i>, not
-          <i>smaller</i>. <b>τ tared</b> is what the band actually judges. Both should go
-          <b>positive when you push toward a higher position value</b>; if they read backwards,
-          flip Direction below.
+          Use <b>Monitor</b> to check the torque estimate and contact state without sending commands.
+          Keep the arm still and unloaded while the joints show <b>Taring</b>. Push and release
+          are detected from the corrected servo-load residual over successive measurements.
         </div>
 
         {blocked && !active && (
@@ -169,26 +187,71 @@ export default function Admittance({ snap }) {
         {st.reason && !active && <div className="help" style={{ marginTop: 8, color: 'var(--warn)' }}>
           Last session stopped: {st.reason}
         </div>}
+        {overloadSample && !active && (
+          <details className="help" style={{ marginTop: 8 }}>
+            <summary>Load at stop</summary>
+            <div>
+              Signed load {overloadSample.signed_load} counts · gravity {overloadSample.tau_gravity?.toFixed(2)} N·m
+              {' · '}stationary baseline {overloadSample.unloaded_residual_center.toFixed(2)} N·m
+              {' · '}moving baseline {overloadSample.moving_residual_center.toFixed(2)} N·m
+            </div>
+            {overloadSample.support_load != null && (
+              <div>
+                Unloaded support {overloadSample.support_load.toFixed(2)} N·m
+                {' · '}estimated friction {overloadSample.kinetic_friction.toFixed(2)} N·m
+              </div>
+            )}
+            <div>
+              Position {overloadSample.position.toFixed(2)} · servo goal {overloadSample.servo_goal.toFixed(2)}
+              {' · '}{phaseLabels[overloadSample.phase]}
+            </div>
+          </details>
+        )}
         {msg && <div className="help" style={{ marginTop: 8, color: 'var(--ok)' }}>{msg}</div>}
         {err && <div className="help" style={{ marginTop: 8, color: 'var(--danger)' }}>Request failed: {err}</div>}
         {guiding && <div className="help" style={{ marginTop: 8, color: 'var(--warn)' }}>
-          ⚠ The arm is following your hand. Keep a hand near E-Stop.
+          ⚠ Guiding is active. The arm can move on release as it returns to the starting pose.
         </div>}
         {st.recording && <div className="help" style={{ marginTop: 6 }}>
           Recording into the teaching buffer — Stop here, then Save on the <b>Teaching</b> page.
         </div>}
       </Card>
 
+      {baseline && <Card title="무외력 자세 기록" style={{ marginBottom: 14 }}>
+        <p className="help">
+          Servo ON 상태에서 <b>Robot Control</b>로 자세를 잡는다. 팔에서 손을 떼고 버튼을 누른다.
+          같은 하중 조건에서 어깨와 팔꿈치 각도를 조금씩 바꿔 반복한다.
+        </p>
+        <div className="btn-row">
+          <button className="btn primary" onClick={capture} disabled={active || blocked !== null || baselineBusy}>
+            {baselineBusy ? '기록 중…' : '현재 자세 기록'}
+          </button>
+          <label>
+            <input type="checkbox" checked={cfg.pose_baseline ?? true} disabled={active || baselineBusy}
+              onChange={e => set('pose_baseline')(e.target.checked)} />
+            {' '}자세별 기준 사용
+          </label>
+          <span className="pill">현재 교정의 기록 {baseline.count}개</span>
+        </div>
+        {baseline.status && <p className="help" role="status">{baseline.status}</p>}
+        {baseline.count > 0 && <p className="help">
+          {active ? (baselineInUse ? '기록한 자세의 무외력 기준 적용 중'
+            : cfg.tare ? '세션 시작 자세의 기준 사용 중' : '현재 자세에 적용할 무외력 기준이 없다.')
+            : baseline.nearby ? '현재 자세 근처에 기록이 있다. 여기서 Monitor를 시작한다.'
+              : '현재 자세는 기록 범위 밖이다.'}
+        </p>}
+      </Card>}
+
       <Card title="Live Torques" style={{ marginBottom: 14 }}>
         <table>
           <thead>
             <tr>
-              <th>Joint</th><th>Guide</th><th className="num">pos</th>
-              <th className="num">τ drive</th><th className="num">τ gravity</th>
-              <th className="num">τ ext</th><th style={{ width: '18%' }}>push</th>
-              <th className="num">defl</th><th className="num">τ pos</th>
-              <th className="num" title="τ ext with the resting baseline removed — this is what the deadband is compared against">τ tared</th>
-              <th className="num">v</th><th className="num">lead</th><th className="num">°C</th>
+              <th>Joint</th><th>Guide</th><th>State</th>
+              <th className="num">Position</th><th className="num">Reference</th><th className="num">Error</th>
+              <th className="num" title="Modeled gravity torque at the current pose (N·m)">τ gravity</th>
+              <th className="num" title="Estimated external torque during a session (N·m)">τ external</th>
+              <th style={{ width: '15%' }}>Push</th><th className="num" title="Virtual spring torque (N·m)">τ spring</th>
+              <th className="num">Lead</th><th className="num">°C</th>
             </tr>
           </thead>
           <tbody>
@@ -205,19 +268,24 @@ export default function Admittance({ snap }) {
                              onChange={e => toggleJoint(j.name, e.target.checked)} />
                     : <span className="help" title="no measured gravity curve — stays rigid">n/a</span>}
                 </td>
+                <td>
+                  {phaseLabels[j.phase] ?? '—'}
+                  {j.phase === 'taring' && j.tare_wait &&
+                    <div className="help">{j.tare_wait}</div>}
+                </td>
                 <td className="num">{j.position ?? '—'}</td>
-                <td className="num">{j.tau_drive?.toFixed(2) ?? '—'}</td>
+                <td className="num">{j.reference ?? '—'}</td>
+                <td className="num">{j.reference_error ?? '—'}</td>
                 <td className="num">{j.tau_gravity?.toFixed(2) ?? '—'}</td>
-                <td className="num" style={{ fontWeight: 600 }}>
-                  {j.tau_ext == null ? '—' : j.tau_ext.toFixed(2)}
+                <td className="num" title={residualDetails(j.torque_sample)}>
+                  {(pushReadoutReady ? j.tau_tared : null)?.toFixed(2) ?? '—'}
                 </td>
-                <td>{j.model ? <TorqueBar tau={j.tau_ext} dead={j.deadband} full={j.abort_at} /> : null}</td>
-                <td className="num" style={{ color: Math.abs(j.deflection ?? 0) > cfg.deflect_deadband ? 'var(--accent-2)' : undefined }}>
-                  {j.deflection ?? '—'}
+                <td title={j.pose_baseline_weight > 0
+                  ? `자세별 기준 · 외력 문턱 ±${j.contact_threshold.toFixed(2)} N·m` : undefined}>
+                  {j.model ? <TorqueBar tau={pushReadoutReady ? j.tau_tared : null}
+                    dead={j.contact_threshold ?? j.deadband} full={j.abort_at} /> : null}
                 </td>
-                <td className="num">{j.tau_pos ?? '—'}</td>
-                <td className="num" style={{ fontWeight: 600 }}>{j.tau_tared ?? '—'}</td>
-                <td className="num">{j.enabled && active ? j.velocity.toFixed(1) : '—'}</td>
+                <td className="num">{j.spring_torque?.toFixed(2) ?? '—'}</td>
                 <td className="num" style={{ color: j.leashed ? 'var(--warn)' : undefined }}>
                   {j.enabled && guiding ? j.lead : '—'}
                 </td>
@@ -229,11 +297,9 @@ export default function Admittance({ snap }) {
           </tbody>
         </table>
         <div className="help" style={{ marginTop: 10 }}>
-          τ ext = τ gravity − τ drive, in N·m, positive toward increasing position. It is
-          <b>not</b> the hand alone: at equilibrium τ ext = τ hand + τ friction, so a parked joint
-          reads its own stiction. That is what the grey band on each bar is — the joint's
-          <b>breakaway friction</b>, below which a reading cannot be told from the arm holding
-          itself. Nothing moves inside it, and nothing should.
+          Push shows the part of the external-torque estimate outside the gray contact band.
+          The readout is available in Monitor or Guiding after the starting baseline is ready.
+          Positive torque points toward increasing raw encoder counts.
           {noModel.length > 0 && <> <b>{noModel.join(', ')}</b> have no measured curve and stay rigid.</>}
         </div>
         {warned.length > 0 && <div className="help" style={{ marginTop: 6, color: 'var(--warn)' }}>
@@ -252,10 +318,12 @@ export default function Admittance({ snap }) {
                onChange={set('damping_scale')} hint="Higher: stiffer, slower. Lower: lighter, faster." />
         <Scale label="Virtual mass ×" value={cfg.mass_scale} min={0.2} max={5} step={0.1}
                onChange={set('mass_scale')} hint="Higher: softer starts and stops, more coasting." />
+        <Scale label="Return stiffness ×" value={cfg.stiffness_scale ?? 1} min={0.2} max={5} step={0.1}
+               onChange={set('stiffness_scale')} hint="Strength of the virtual spring toward the starting pose." />
         <Scale label="Deadband ×" value={cfg.deadband_scale} min={0} max={2} step={0.05}
                onChange={set('deadband_scale')} hint="× the measured friction. Below 1 the arm starts to drift on its own." />
         <Scale label="Deflection gain" value={cfg.position_gain} min={0} max={5} step={0.1}
-               onChange={set('position_gain')} hint="Weight of the second channel: how far the joint has been pushed off its goal. 0 turns it off and leaves only the drive channel, which is blind whenever friction is already holding gravity." />
+               onChange={set('position_gain')} hint="Optional corroboration near a static goal. Zero uses the torque residual alone." />
         <Scale label="Deflection deadband" value={cfg.deflect_deadband} min={0.2} max={5} step={0.1}
                onChange={set('deflect_deadband')} hint="Deflection below this is the servo's own standing error, not a hand. Measured at rest: never above 0.49 units." />
         <Scale label="Max speed" value={cfg.max_speed} min={1} max={30} step={1}
@@ -265,31 +333,19 @@ export default function Admittance({ snap }) {
         <div className="slider-row" title="Learn each channel's resting value while the joint is idle and subtract it. Off, the band must cover the whole of τ gravity and the servo's sag; on, only the change a hand makes.">
           <label>Auto-tare</label>
           <div className="btn-row">
-            <button className={`btn ${cfg.tare ? 'primary' : ''}`} onClick={() => set('tare')(true)}>on</button>
-            <button className={`btn ${!cfg.tare ? 'primary' : ''}`} onClick={() => set('tare')(false)}>off</button>
+            <button className={`btn ${cfg.tare ? 'primary' : ''}`} disabled={active} onClick={() => set('tare')(true)}>on</button>
+            <button className={`btn ${!cfg.tare ? 'primary' : ''}`} disabled={active} onClick={() => set('tare')(false)}>off</button>
           </div>
           <span className="val" />
         </div>
         <Scale label="Tare time const (s)" value={cfg.tare_tau_s} min={0.2} max={5} step={0.1}
-               onChange={set('tare_tau_s')} hint="How fast the resting baseline adapts. Frozen while the joint moves, so a sustained push is never absorbed into it." />
+               onChange={set('tare_tau_s')} hint="Adaptation rate once the arm is settled at its reference without contact." />
         <Scale label="Band × model error" value={cfg.model_band_k} min={0.5} max={8} step={0.1}
                onChange={set('model_band_k')} hint="With auto-tare on, the deadband is this multiple of the joint's out-of-sample gravity-model error — that error is what survives the tare over a motion. Friction is not in it: the tare already removed it." />
         <Scale label="Breakaway × (tare off only)" value={cfg.static_ratio} min={1} max={5} step={0.1}
                onChange={set('static_ratio')} hint="Static friction as a multiple of the swept (kinetic) value. The sweeps measure a MOVING joint; a parked one is held by more, and τ ext at rest is that friction rather than a hand. Too low and the arm's own stiction reads as a push." />
         <Scale label="Abort margin (N·m)" value={cfg.abort_margin} min={0.5} max={10} step={0.5}
                onChange={set('abort_margin')} hint="Stop the session when a joint's τ ext exceeds its deadband by this much. Absolute, so the ceiling cannot balloon at a heavy pose." />
-        <div className="slider-row">
-          <label>Direction</label>
-          <div className="btn-row">
-            <button className={`btn ${cfg.direction === 1 ? 'primary' : ''}`} onClick={() => set('direction')(1)}>normal</button>
-            <button className={`btn ${cfg.direction === -1 ? 'primary' : ''}`} onClick={() => set('direction')(-1)}>inverted</button>
-          </div>
-          <span className="val" />
-        </div>
-        <div className="help" style={{ marginTop: 8 }}>
-          Direction only flips how a sensed push is turned into motion; the τ ext column is
-          unaffected, so Monitor still shows the raw sign convention.
-        </div>
       </Card>
     </>
   )

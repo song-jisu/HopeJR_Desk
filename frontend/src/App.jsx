@@ -31,7 +31,7 @@ const SUBTITLE = {
   control: 'Servo, homing, jog & emergency stop',
   hand: 'Finger control, grip patterns & contact detection',
   teaching: 'Hand-guiding: move the arm by hand, record & replay',
-  admittance: 'Gravity-compensated guiding: servos powered, the arm follows your push',
+  admittance: 'Gravity-compensated guiding with return to the starting pose',
   calibration: 'Range-finder: backdrive joints to record min/max',
   config: 'Per-servo limits and home offsets',
   logs: 'Event & error history',

@@ -70,6 +70,7 @@ export const api = {
   admConfig: (cfg) => jpost('/api/admittance/config', cfg),
   admStart: (dry_run, record = false) => jpost('/api/admittance/start', { dry_run, record }),
   admStop: () => jpost('/api/admittance/stop'),
+  admCaptureUnloaded: () => jpost('/api/admittance/baseline/capture'),
   // config + logs
   getConfig: () => jget('/api/config'),
   updateConfig: (cfg) => jpost('/api/config', cfg),

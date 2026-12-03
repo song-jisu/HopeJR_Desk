@@ -3,6 +3,7 @@ README.md
 backend/README.md
 backend/app/__init__.py
 backend/app/admittance.py
+backend/app/admittance_baseline.py
 backend/app/backends/__init__.py
 backend/app/backends/base.py
 backend/app/backends/mock.py
@@ -124,8 +125,17 @@ backend/identification/wrist_yaw_none.csv
 backend/identification/wrist_yaw_none.json
 backend/link_params.json
 backend/requirements.txt
-figures/tendon-hand-experiment-architecture.pdf
-figures/tendon-hand-experiment-architecture_edited.png
+docs/README.md
+docs/admittance.md
+docs/architecture.md
+docs/calibration.md
+docs/configuration.md
+docs/dashboard.md
+docs/hand-control.md
+docs/hand-experiment.md
+docs/logs.md
+docs/robot-control.md
+docs/teaching.md
 frontend/index.html
 frontend/package-lock.json
 frontend/package.json
@@ -172,6 +182,7 @@ scripts/run_backend.sh
 scripts/run_frontend.ps1
 scripts/run_frontend.sh
 test/.gitignore
+test/estimate_arm_gravity.py
 test/hand_identification/README.md
 test/hand_identification/capture.py
 test/hand_identification/compare_fingers.py
@@ -191,3 +202,4 @@ test/hand_identification/requirements.txt
 test/hand_identification/rgbd_calibration.py
 test/hand_identification/sim_discovery.py
 test/hand_identification/test_load_dynamics.py
+test/test_admittance.py

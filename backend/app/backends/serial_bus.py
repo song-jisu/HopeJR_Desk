@@ -28,7 +28,7 @@ import threading
 import time
 
 from ..hardware import ALL_MOTORS, ARM_MOTORS, HAND_MOTORS, MOTOR_BY_NAME, clamp
-from ..models import MotorState, RobotStatus
+from ..models import ArmLoadPose, MotorState, RobotStatus
 
 ARM_ORDER = [m.name for m in ARM_MOTORS]
 HAND_ORDER = [m.name for m in HAND_MOTORS]
@@ -90,9 +90,10 @@ HAND_CURRENT_SIGN_BIT = 10
 
 
 def _signed(value, sign_bit: int | None) -> float:
-    """Decode one sign-magnitude word. Negative = the servo is loaded/driving
-    toward decreasing position. `sign_bit` None means the value already carries
-    its sign (lerobot decoded it) and must be passed through untouched."""
+    """Decode the device's sign-magnitude register value.
+
+    `sign_bit` None means LeRobot has already decoded the signed value.
+    """
     v = int(value)
     if sign_bit is None:
         return float(v)
@@ -339,6 +340,7 @@ class SerialBackend:
         self._cur = {k: 0.0 for k in self._cmd}    # magnitude (see ARM_CURRENT_REG)
         self._load = {k: 0.0 for k in self._cmd}   # SIGNED torque proxy
         self._load_t: dict[str, float] = {}
+        self._arm_load_pose: dict[str, ArmLoadPose] = {}
         self._temp = {k: 0.0 for k in self._cmd}
         self._vel = {k: 0.0 for k in self._cmd}
         # When each motor's position was last read. Velocity needs a per-motor
@@ -587,6 +589,8 @@ class SerialBackend:
                         with self._lock:
                             arm_goals = {n_: self._out[n_] for n_ in ARM_ORDER}
                         self._arm.write_goals(arm_goals)
+                        with self._lock:
+                            self._sent.update(arm_goals)
 
                 # read present position every cycle (serial IO outside the lock).
                 # Skipped during calibration: half-turn homing clears the software
@@ -599,28 +603,16 @@ class SerialBackend:
                     # cycles, but goal writes (a single sync_write) go out at
                     # double the rate, which is what actually moves the robot.
                     ap = self._arm.read_all("Present_Position", normalize=True) if self._arm else {}
+                    arm_time = time.time()
+                    self._update_positions(ap, arm_time)
+                    # Sample arm load with this pose before the slower hand reads.
+                    if n % 2 == 0 and set(ap) == set(ARM_ORDER):
+                        self._read_arm_load(arm_time)
                     hp = {}
                     if self._hand:
                         half = HAND_ORDER[n % 2::2]
                         hp = self._hand.read_some("Present_Position", half, normalize=True)
-                    with self._lock:
-                        t_read = time.time()
-                        # Differentiate position for velocity. The reading is
-                        # quantized to encoder counts, so a bare difference at
-                        # 50 Hz is mostly quantization noise — smooth it. Sign
-                        # is what the identification sweep needs (which way the
-                        # joint is travelling), so this stays signed.
-                        for k, v in {**ap, **hp}.items():
-                            t_was = self._pos_t.get(k)
-                            if t_was is not None:
-                                d = t_read - t_was
-                                if 0 < d < 1.0:
-                                    inst = (v - self._pos.get(k, v)) / d
-                                    self._vel[k] = 0.7 * self._vel.get(k, 0.0) + 0.3 * inst
-                            self._pos_t[k] = t_read
-                        self._pos.update(ap)
-                        self._pos.update(hp)
-                        self._last_read = t_read
+                    self._update_positions(hp, time.time())
 
                 # calibration: on start, center the arm pose (half-turn homing) so
                 # ranges don't cross the encoder wrap — done here in the worker
@@ -709,7 +701,6 @@ class SerialBackend:
             except Exception:
                 return {}
         ac = safe(self._arm, ARM_CURRENT_REG)
-        al = safe(self._arm, ARM_LOAD_REG)
         hc = safe(self._hand, HAND_CURRENT_REG)
         hand_load_time = time.time()
         at = safe(self._arm, "Present_Temperature")
@@ -723,8 +714,6 @@ class SerialBackend:
             # are the same reading, once as magnitude and once with its sign.
             for k, v in ac.items():
                 self._cur[k] = abs(_signed(v, ARM_CURRENT_SIGN_BIT))
-            for k, v in al.items():
-                self._load[k] = _signed(v, ARM_LOAD_SIGN_BIT)
             for k, v in hc.items():
                 sv = _signed(v, HAND_CURRENT_SIGN_BIT)
                 self._cur[k] = abs(sv)
@@ -734,6 +723,38 @@ class SerialBackend:
                 self._temp[k] = float(v)             # already deg C
             for k, v in {**av, **hv}.items():
                 self._volt[k] = float(v) / 10.0      # Feetech Present_Voltage is 0.1V units
+
+    def _update_positions(self, positions, timestamp: float) -> None:
+        if not positions:
+            return
+        with self._lock:
+            for name, value in positions.items():
+                previous = self._pos_t.get(name)
+                if previous is not None and 0 < timestamp - previous < 1.0:
+                    velocity = (value - self._pos[name]) / (timestamp - previous)
+                    self._vel[name] = 0.7 * self._vel.get(name, 0.0) + 0.3 * velocity
+                self._pos_t[name] = timestamp
+            self._pos.update(positions)
+            self._last_read = timestamp
+
+    def _read_arm_load(self, position_time: float) -> None:
+        if self._arm is None:
+            return
+        try:
+            loads = self._arm.read_all(ARM_LOAD_REG, normalize=False)
+        except Exception:
+            return  # The timestamp remains stale and guiding detects the missing data.
+        sample_time = time.time()
+        if set(loads) != set(ARM_ORDER) or not 0 <= sample_time - position_time <= 0.06:
+            return
+        with self._lock:
+            for name, raw in loads.items():
+                self._load[name] = _signed(raw, ARM_LOAD_SIGN_BIT)
+                self._load_t[name] = sample_time
+                self._arm_load_pose[name] = ArmLoadPose(
+                    timestamp=position_time, position=round(self._pos[name], 3),
+                    velocity=round(self._vel.get(name, 0.0), 3), goal=round(self._out[name], 3),
+                )
 
     # --- reads ---------------------------------------------------------------
     def step(self, dt: float) -> None:
@@ -752,6 +773,7 @@ class SerialBackend:
                     current_signed=round(self._load.get(name, 0.0), 1),
                     load_sample_ts=self._load_t.get(name),
                     position_sample_ts=self._pos_t.get(name),
+                    arm_load_pose=self._arm_load_pose.get(name),
                     goal=round(self._out.get(name, 0.0), 3),
                     temperature=round(self._temp.get(name, 0.0), 1),
                     voltage=round(self._volt.get(name, 0.0), 1),
@@ -781,6 +803,15 @@ class SerialBackend:
             raise KeyError(name)
         with self._lock:
             self._cmd[name] = clamp(spec, position)
+
+    def arm_torque_enabled(self) -> bool:
+        return self._arm_on and self._want_arm and not self._estop
+
+    def freeze_arm_goals(self, names) -> None:
+        """Cancel pending slews at the last issued goal if feedback is unavailable."""
+        with self._lock:
+            for name in names:
+                self._cmd[name] = self._out[name] = self._sent.get(name, self._out[name])
 
     def get_slew_rate(self, unit: str) -> float:
         return self.arm_rate if unit == "arm" else self.hand_rate

@@ -1,9 +1,8 @@
 """Admittance hand-guiding endpoints (see app/admittance.py).
 
-Push the arm, it moves; let go, it holds — with the servos POWERED, unlike
-/api/teaching which cuts torque and lets the arm be backdriven. The force is not
-measured by a sensor: it is what the identified gravity model says is left over
-in the servo's own drive effort.
+The powered arm follows a detected push and returns to the starting pose
+after release. The controller estimates the push from the signed servo load
+and a gravity model.
 """
 from __future__ import annotations
 
@@ -49,3 +48,8 @@ async def start(req: AdmittanceStart):
 @router.post("/stop", response_model=ActionResult)
 def stop():
     return get_manager().admittance.stop()
+
+
+@router.post("/baseline/capture", response_model=ActionResult)
+async def capture_baseline():
+    return await get_manager().admittance.capture_unloaded_pose()

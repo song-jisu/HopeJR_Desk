@@ -6,6 +6,13 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 
+class ArmLoadPose(BaseModel):
+    timestamp: float
+    position: float
+    velocity: float
+    goal: float
+
+
 class MotorState(BaseModel):
     name: str
     servo_id: int
@@ -23,6 +30,7 @@ class MotorState(BaseModel):
     # Serial bus read times. A cached value can appear in multiple snapshots.
     load_sample_ts: Optional[float] = None
     position_sample_ts: Optional[float] = None
+    arm_load_pose: Optional[ArmLoadPose] = None
     # The goal actually being sent to the servo right now. `command` is where the
     # UI wants the joint and jumps the instant a target is set; this is how far
     # the slew limiter has let it travel. They differ for the whole of a ramp,
@@ -133,18 +141,16 @@ class AdmittanceConfig(BaseModel):
                                  description="higher = the arm resists more, moves slower")
     mass_scale: float = Field(1.0, gt=0, le=10,
                               description="higher = more virtual inertia; softer start/stop")
+    stiffness_scale: float = Field(1.0, gt=0, le=5,
+                                   description="virtual spring toward the measured session start pose")
     deadband_scale: float = Field(1.0, ge=0, le=3,
                                   description="x the joint's identified Coulomb friction; "
                                               "below 1 the arm starts to drift on its own")
-    tare: bool = Field(True, description="learn each channel's resting value while the joint "
-                                         "is idle and subtract it. Without this the band has to "
-                                         "cover the WHOLE of tau_g (the friction holding gravity) "
-                                         "and the servo's gravity sag; with it, only the change a "
-                                         "hand makes")
+    tare: bool = Field(True, description="measure the unloaded starting baseline and adapt it "
+                                         "only after a stable hold at the reference pose")
+    pose_baseline: bool = Field(True, description="use saved unloaded measurements near the recorded arm poses")
     tare_tau_s: float = Field(1.5, ge=0.2, le=10,
-                              description="time constant of that baseline, seconds. It is frozen "
-                                          "whenever the joint is moving, or a sustained push would "
-                                          "be absorbed into it and the guiding would stall")
+                              description="time constant for baseline adaptation while holding the reference")
     model_band_k: float = Field(2.5, ge=0.5, le=10,
                                 description="deadband as a multiple of the joint's OUT-OF-SAMPLE "
                                             "gravity-model error, used when tare is on. That "
@@ -163,12 +169,9 @@ class AdmittanceConfig(BaseModel):
                                             "this hard'), so it cannot balloon with the load")
     abort_hold_s: float = Field(0.4, ge=0.05, le=5,
                                 description="...for this long; a brief knock is not a runaway")
-    position_gain: float = Field(1.0, ge=0, le=10,
-                                 description="weight of the DEFLECTION channel (0 disables). "
-                                             "A joint pushed off its goal has been moved by "
-                                             "something, and with the servo barely pushing back "
-                                             "that something is a hand — a far stronger signal "
-                                             "than the drive register at a light pose")
+    position_gain: float = Field(0.0, ge=0, le=10,
+                                 description="optional corroboration of torque evidence near a static goal. "
+                                             "Zero disables; never integrated as torque")
     deflect_deadband: float = Field(0.5, ge=0.1, le=10,
                                     description="deflection below this is the servo's own "
                                                 "standing error, not a hand, in normalized units")
@@ -177,8 +180,7 @@ class AdmittanceConfig(BaseModel):
                             description="the goal may never lead the MEASURED position by "
                                         "more than this — the leash that bounds a sign error")
     temp_limit: float = Field(55.0, ge=30, le=80, description="stop if any arm servo reaches this, degC")
-    direction: int = Field(1, description="+1, or -1 to invert the sensed push direction "
-                                          "globally if the load register polarity is opposite")
+    direction: Literal[1] = Field(1, description="follow the direction of a detected external push")
     exclude: list[str] = Field(default_factory=list,
                                description="model-covered joints to leave rigid")
 

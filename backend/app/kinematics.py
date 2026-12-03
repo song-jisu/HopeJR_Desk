@@ -167,7 +167,8 @@ class ArmKinematics:
             lo, hi = c.get("range_min"), c.get("range_max")
             if lo is None or hi is None or hi <= lo:
                 continue
-            spans[m] = (hi - lo) / COUNTS_PER_REV * 2.0 * math.pi
+            direction = -1.0 if c.get("drive_mode") else 1.0
+            spans[m] = direction * (hi - lo) / COUNTS_PER_REV * 2.0 * math.pi
         self._span_rad = spans
 
     def motor_to_angle(self, motor: str, pos_norm: float) -> float | None:
@@ -327,7 +328,8 @@ def _to_raw(motor: str, q: float) -> float | None:
     lo, hi = c.get("range_min"), c.get("range_max")
     if lo is None or hi is None or hi <= lo:
         return None
-    return lo + (max(-100.0, min(100.0, q)) + 100.0) / 200.0 * (hi - lo)
+    direction = -1.0 if c.get("drive_mode") else 1.0
+    return lo + (max(-100.0, min(100.0, direction * q)) + 100.0) / 200.0 * (hi - lo)
 
 
 def to_raw(motor: str, q: float) -> float | None:

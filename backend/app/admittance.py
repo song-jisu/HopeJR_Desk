@@ -1,92 +1,29 @@
-"""Admittance hand-guiding — push the arm, it moves; let go, it holds.
+"""Position-command admittance for the powered arm.
 
-WHAT MAKES THIS POSSIBLE WITHOUT A FORCE SENSOR
------------------------------------------------
-These servos take position goals only, and there is no F/T sensor anywhere on
-the arm. The one force-ish quantity available is Present_Load: the SIGNED drive
-duty the servo is currently applying. On its own that number is useless for
-guiding, because at any pose most of it is the arm holding itself up.
+The controller converts the compensated servo-load residual into a push
+estimate in raw encoder coordinates. The outer loop uses a fixed reference
+and angular displacement in radians:
 
-The identification runs (identify.py, backend/identification/) measured exactly
-that self-holding part, per joint, as a function of the joint's own position:
+    M * x'' + D * x' = tau_external        during contact
+    M * x'' + D * x' + K * x = 0           after release
+    q_goal = q_ref + x
 
-    tau_g(q) = A cos(th) + B sin(th)     th = (raw - 2047) * 2pi/4096
-
-So subtract it. What is left of the drive is the servo answering something that
-is NOT gravity — and while a position servo sits at a goal, the only thing that
-routinely produces that is a hand pushing the link:
-
-    tau_drive  = k_tau * Present_Load          (N*m, measured)
-    tau_g      = the identified curve at q     (N*m, predicted)
-    tau_ext    = tau_g - tau_drive             (N*m, the HAND's torque)
-
-The sign flip in the last line is the whole physical argument: a position servo
-answers a push by driving AGAINST it, so the residual drive points opposite the
-hand. `tau_ext` as defined above is positive when the hand pushes the joint
-toward increasing raw counts, which is also the direction of increasing
-normalized position (drive_mode is 0 on every arm servo). One frame throughout.
-
-FROM TORQUE TO MOTION
----------------------
-Second-order admittance per joint, integrated in normalized units:
-
-    M v' + D v = tau_ext          (deadbanded)
-    goal += v dt
-
-D sets how fast a given push moves the joint; M sets how abruptly it starts and
-stops. Both default to per-joint values derived from that joint's own identified
-friction, because the joints differ by an order of magnitude — shoulder_pitch
-carries 9 N*m of gravity span against wrist_roll's 0.13, and one global gain
-that suits either is violent or dead on the other.
-
-WHY THE DEADBAND IS THE FRICTION TERM
--------------------------------------
-The same sweeps that gave tau_g gave the Coulomb friction at each joint, and
-that is precisely the size of the lie in tau_drive: below it, a residual is
-indistinguishable from the joint's own stiction. Feeding that through the
-integrator is what makes an arm drift on its own. So the deadband is not a tuned
-number, it is the measured noise floor, and it is applied smoothly
-(|tau| - dead, not a hard gate) so the response has no step at the edge.
-
-FOUR THINGS KEEP IT FROM RUNNING AWAY
--------------------------------------
-The failure mode of a position-lead scheme is positive feedback: if the sign
-were inverted, every push would drive the joint further and pull harder.
-
-  1. LEASH      the goal may never lead the MEASURED position by more than
-                `max_lead`. A sign error then costs a bounded excursion instead
-                of a full-speed traverse, and v is bled to zero while clamped so
-                the integrator cannot wind up behind the leash.
-  2. SPEED CAP  |v| <= max_speed, so the arm cannot be commanded faster than a
-                person can react.
-  3. ABORT      |tau_ext| beyond a multiple of the joint's friction for longer
-                than a moment stops the session and holds. Real guiding does not
-                need that much force; a runaway produces it immediately.
-  4. MONITOR    dry_run computes and publishes everything and commands nothing,
-                so the signs can be checked against a real hand on the real arm
-                before any motion is enabled. Start here.
-
-WHAT IS NOT MODELLED
---------------------
-Only the five joints the identification covers can be guided
-(shoulder_pitch, shoulder_roll, elbow_flex, wrist_roll, wrist_pitch);
-shoulder_yaw and wrist_yaw have no measured curve, and the URDF's placeholder
-masses are not a substitute, so they stay powered and rigid.
-
-Each curve was fitted with the OTHER joints parked at a recorded background
-pose (`background_raw`), and only shoulder_pitch carries a cross-joint term (its
-elbow dependence). Guiding far from a joint's background pose is therefore
-extrapolation: the reported `pose_dev` says how far out the arm currently is,
-and a joint past `POSE_DEV_WARN` counts is flagged rather than silently trusted.
+A confirmed push drives the displacement. On release the virtual spring
+brings the goal back to the measured starting pose.
 """
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from dataclasses import dataclass, field
 import math
+from statistics import median
 import time
 from typing import Optional
 
 from . import kinematics
+from .admittance_baseline import (CAPTURE_MIN_SAMPLES, CAPTURE_SECONDS, CAPTURE_TIMEOUT, MAX_SAMPLE_GAP,
+                                   PoseSample, UnloadedBaselines, make_pose)
 from .models import ActionResult, AdmittanceConfig
 
 # Control rate. Above the 20 Hz telemetry tick on purpose: the loop re-reads the
@@ -103,26 +40,76 @@ EDGE_MARGIN = 5.0
 # encoder counts (4096/rev, so 400 counts ~ 35 deg).
 POSE_DEV_WARN = 400.0
 
-# Deflection that counts as "one deadband worth" of push, in normalized units.
-# Only sets the scale between the two channels; `position_gain` tunes the rest.
-# 2.0 because the measured hand pushes deflected joints 1.3-4.4 units while the
-# servo's own standing error never exceeded 0.49.
-DEFLECT_REF = 2.0
-
-# Below these the joint counts as idle, and the auto-tare baselines may adapt.
-IDLE_QD = 0.6      # measured joint speed, normalized units/s
-IDLE_V = 0.3       # speed this loop is itself commanding
-
-# Over this much speed beyond IDLE_QD the drive channel is faded out entirely
-# and the deflection channel has the joint to itself.
-TORQUE_FADE = 1.0
-
+IDLE_QD = 0.6                     # normalized units/s
+IDLE_V = 0.3
+CONTACT_ON_S = 0.12
+CONTACT_OFF_S = 0.30
+RELEASE_RATIO = 0.55
+START_TARE_S = 0.45
+START_TARE_TIMEOUT_S = 8.0
+START_TARE_MAX_GAP_S = 0.30
+START_TARE_MAX_OFFSET = 2.0       # settling allowance in normalized units
+QUIET_TARE_S = 0.75
+REFERENCE_POSITION_TOL = 0.65    # normalized units
+REFERENCE_TARGET_TOL = 0.08
+POSITION_MAX_AGE_S = 0.5
+LOAD_MAX_AGE_S = 0.75
+SPRING_TIME_S = 1.3
 ARM_ORDER = kinematics.ARM_MOTORS
 
 
-def _derive(friction: float) -> tuple[float, float, float]:
-    """Per-joint (damping, virtual mass, deadband) from that joint's own
-    identified numbers.
+@dataclass(frozen=True)
+class TareSample:
+    time: float
+    position: float
+    goal: float
+    torque: float
+    support_load: float | None
+
+
+@dataclass
+class JointState:
+    reference: float
+    rad_per_unit: float
+    x: float = 0.0
+    v: float = 0.0
+    phase: str = "taring"
+    bias_tau: float = 0.0
+    bias_defl: float = 0.0
+    tare_goal: float | None = None
+    baseline_at_start: float | None = None
+    support_load_at_start: float | None = None
+    tare_samples: list[TareSample] = field(default_factory=list)
+    last_load_ts: float | None = None
+    last_load_position: float | None = None
+    tau: float = 0.0
+    moving_weight: float = 0.0
+    contact_since: float | None = None
+    release_since: float | None = None
+    overload_since: float | None = None
+    quiet_since: float | None = None
+    torque_sample: dict = field(default_factory=dict)
+    recent_load_samples: deque[dict] = field(default_factory=lambda: deque(maxlen=24))
+
+    @property
+    def encoder_step(self) -> float:
+        return math.tau / (kinematics.COUNTS_PER_REV * abs(self.rad_per_unit))
+
+
+def _fresh(timestamp: float | None, now: float, max_age: float) -> bool:
+    return timestamp is not None and -.05 <= now - timestamp <= max_age
+
+
+def _angular_scale(cal: dict) -> float:
+    low, high = cal.get("range_min"), cal.get("range_max")
+    if low is None or high is None or high <= low:
+        return 0.0
+    direction = -1.0 if cal.get("drive_mode") else 1.0
+    return direction * (high - low) * math.tau / (200.0 * kinematics.COUNTS_PER_REV)
+
+
+def _derive(friction: float) -> tuple[float, float]:
+    """Per-joint damping and virtual mass from identified friction.
 
     Damping is set so a push of about twice the joint's friction moves it at a
     comfortable walking pace (~6 normalized units/s) — that keeps a heavy joint
@@ -133,7 +120,7 @@ def _derive(friction: float) -> tuple[float, float, float]:
     dead = max(0.02, friction)
     damping = max(0.04, dead / 6.0)
     mass = 0.3 * damping          # M/D = 0.3 s: settles in about a third of a second
-    return damping, mass, dead
+    return damping, mass
 
 
 class AdmittanceRunner:
@@ -151,13 +138,13 @@ class AdmittanceRunner:
         self._abort = False
         self._abort_reason: Optional[str] = None
         self._t0 = 0.0
-        self._v: dict[str, float] = {}
-        self._target: dict[str, float] = {}
-        self._hot: dict[str, float] = {}      # how long |tau_ext| has been extreme
-        self._tau_g: dict[str, float] = {}    # gravity at the live pose (sets the deadband)
-        # Per-channel resting baselines, learned while the joint is idle.
-        self._bias_tau: dict[str, float] = {}
-        self._bias_defl: dict[str, float] = {}
+        self._axes: dict[str, JointState] = {}
+        self._tare = True
+        self.unloaded = UnloadedBaselines()
+        self._baseline_busy = False
+        self._baseline_status = ""
+        self._baseline_cal: dict = {}
+        self._baseline_scales: dict[str, float] = {}
         self._state: dict = {"active": False, "dry_run": False, "reason": None}
         self._live: dict[str, dict] = {}      # per-joint numbers for the UI
 
@@ -185,20 +172,17 @@ class AdmittanceRunner:
                 and kinematics.torque_scale(j) is not None]
 
     # --- the estimate --------------------------------------------------------
-    def external_torque(self, motors) -> dict[str, Optional[float]]:
-        """Per-arm-joint hand torque (N*m), or None where it is not knowable.
+    def external_torque(self, motors, gravity=None) -> dict[str, Optional[float]]:
+        """Uncorrected push proxy, positive toward increasing raw encoder counts."""
+        return {joint: -value if value is not None else None
+                for joint, value in self._load_residual(motors, gravity).items()}
 
-        None is not zero: a joint with no measured gravity curve has no way to
-        tell a hand from its own weight, and reporting 0.0 there would invite a
-        caller to guide it.
-        """
+    def _load_residual(self, motors, gravity=None) -> dict[str, Optional[float]]:
+        """Gravity minus signed load, in the convention used by saved baselines."""
         positions = {m.name: m.position for m in motors if m.unit == "arm"}
         if not positions:
             return {}
-        tau_g = kinematics.gravity_torque(positions)
-        # Kept for the control loop: the deadband is load dependent, so the tick
-        # that turns a residual into motion needs the same tau_g this used.
-        self._tau_g = {k: v for k, v in tau_g.items() if v is not None}
+        tau_g = kinematics.gravity_torque(positions) if gravity is None else gravity
         out: dict[str, Optional[float]] = {}
         for m in motors:
             if m.unit != "arm":
@@ -209,52 +193,25 @@ class AdmittanceRunner:
                 else round(g - k * m.current_signed, 4)
         return out
 
-    def _tune(self, joint: str, tau_g: Optional[float] = None) -> dict:
+    def _tune(self, joint: str, support_load: Optional[float] = None) -> dict:
         """Effective gains for one joint: derived defaults x the global scales.
 
-        `tau_g` is the gravity torque at the CURRENT pose. It belongs here
-        because the deadband is the joint's friction and friction scales with
-        the load the gear train is carrying -- so the band has to breathe with
-        the pose. A fixed band was too wide where gravity is light (a real push
-        went unanswered) and too narrow where it is heavy (the joint crept on
-        its own); both showed up on the arm.
+        Friction scales with the unloaded support effort. The measured
+        stationary baseline corrects that effort for gravity-model error.
         """
-        kinetic = kinematics.joint_friction(joint, tau_g) or 0.0
-        # BREAKAWAY, not the swept value. What the sweeps measure is a MOVING
-        # joint's friction; a stationary one is held by a larger static friction,
-        # and the arm demonstrates it -- pushed by hand into a pose where the
-        # model says 2.7 N*m of gravity, it stays there with the servo's drive
-        # register reading a flat zero. Nothing is holding it but stiction.
-        #
-        # That matters because tau_ext is not the hand torque. At equilibrium
-        #     tau_drive + tau_grav + tau_hand + tau_fric = 0,   |tau_fric| <= mu
-        # so     tau_ext = tau_g - tau_drive = tau_hand + tau_fric
-        # and the band that separates a hand from nothing is mu -- the static mu
-        # while the joint is parked. Using the swept value there reads the arm's
-        # own stiction as a 2 N*m hand, which is exactly what tripped the runaway
-        # guard on the first real attempt.
-        # With the tare on, the band is the MODEL ERROR, not the friction: the
-        # tare has already removed the friction that was holding gravity, and
-        # what accumulates over a motion (baseline frozen) is how wrong tau_g is.
-        # Measured idle noise after taring is 0.001-0.185 N*m, against
-        # friction-sized bands of 0.10-2.16 -- 25x to 1600x oversized, and the
-        # ordering was backwards: elbow_flex has the best model of the seven
-        # (0.053 N*m held out) and carried the widest band of the seven.
+        kinetic = kinematics.joint_friction(joint, support_load) or 0.0
         err = kinematics.model_error(joint)
-        if self.cfg.tare and err:
-            dead = max(0.02, err * self.cfg.model_band_k)
-        else:
-            dead = kinetic * self.cfg.static_ratio
-        d, m, _ = _derive(kinetic)
+        tare = self._tare if self._state.get("active") else self.cfg.tare
+        dead = self.cfg.model_band_k * err if tare and err else kinetic * self.cfg.static_ratio
+        damping, mass = _derive(kinetic)
+        dead = max(0.02, dead * self.cfg.deadband_scale)
         return {
-            "damping": d * self.cfg.damping_scale,
-            "mass": m * self.cfg.mass_scale,
-            "deadband": dead * self.cfg.deadband_scale,
-            # An ABSOLUTE margin over the band, not a multiple of it. A multiple
-            # ballooned to 11 N*m at a heavy shoulder pose -- toothless exactly
-            # where the arm has the most authority. This says "no hand pushes
-            # this much harder than the floor", which is what it should say.
-            "abort": dead * self.cfg.deadband_scale + self.cfg.abort_margin,
+            "kinetic": kinetic,
+            "damping": damping * self.cfg.damping_scale,
+            "mass": mass * self.cfg.mass_scale,
+            "stiffness": damping * self.cfg.stiffness_scale / SPRING_TIME_S,
+            "deadband": dead,
+            "abort": dead + self.cfg.abort_margin,
         }
 
     def _pose_dev(self, positions: dict[str, float], joint: str) -> Optional[float]:
@@ -293,26 +250,36 @@ class AdmittanceRunner:
         by = {m.name: m for m in motors}
         positions = {m.name: m.position for m in motors if m.unit == "arm"}
         tau_g = kinematics.gravity_torque(positions) if positions else {}
-        ext = self.external_torque(motors) if motors else {}
+        ext = self.external_torque(motors, tau_g) if motors else {}
         guidable = set(self.guidable())
+        enabled = guidable - set(self.cfg.exclude)
+        calibration = self._arm_calibration() if self.supported() else {}
+        poses = [p for p in self.unloaded.poses if p.calibration == calibration]
+        scales = self._pose_scales(calibration)
+        nearby = bool(self.unloaded.estimate(positions, calibration, scales)) if poses else False
 
         joints = []
         for j in ARM_ORDER:
             m = by.get(j)
             k = kinematics.torque_scale(j)
-            tune = self._tune(j, tau_g.get(j))
             live = self._live.get(j, {})
+            sample = live.get("torque_sample") or {}
+            residual = sample.get("raw_residual")
+            tune = self._tune(j, sample.get("support_load", tau_g.get(j)))
             dev = self._pose_dev(positions, j) if j in guidable else None
             joints.append({
                 "name": j,
                 "model": j in guidable,
-                "enabled": j in self._enabled_set(),
+                "enabled": j in enabled,
                 "position": None if m is None else round(m.position, 2),
                 "k_tau": k,
-                "tau_drive": None if (m is None or k is None)
-                             else round(k * m.current_signed, 4),
-                "tau_gravity": tau_g.get(j),
-                "tau_ext": ext.get(j),
+                "tau_drive": sample.get("tau_drive", None if (m is None or k is None)
+                                        else round(k * m.current_signed, 4)),
+                "tau_gravity": sample.get("tau_gravity", tau_g.get(j)),
+                "tau_ext": -residual if residual is not None else ext.get(j),
+                "signed_load": sample.get("signed_load", None if m is None else m.current_signed),
+                "load_sample_ts": sample.get("load_timestamp", None if m is None else m.load_sample_ts),
+                "measured_velocity": None if m is None else m.velocity,
                 "deadband": round(tune["deadband"], 4),
                 "damping": round(tune["damping"], 4),
                 "mass": round(tune["mass"], 4),
@@ -321,7 +288,7 @@ class AdmittanceRunner:
                 "pose_warn": dev is not None and dev > POSE_DEV_WARN,
                 "velocity": round(live.get("v", 0.0), 3),
                 "deflection": live.get("deflection"),
-                "tau_pos": live.get("tau_pos"),
+                "tau_pos": 0.0 if live else None,  # position error never contributes input torque
                 "tau_tared": live.get("tau_tared"),
                 "drive_w": live.get("drive_w"),
                 "bias_tau": live.get("bias_tau"),
@@ -329,6 +296,14 @@ class AdmittanceRunner:
                 "goal": live.get("target"),
                 "lead": live.get("lead"),
                 "leashed": live.get("leashed", False),
+                **{key: live.get(key) for key in (
+                    "phase", "reference", "reference_error", "displacement_rad", "velocity_rad_s",
+                    "spring_torque", "stiffness_N_m_rad", "tau_input", "dt_s", "friction_model_weight",
+                    "speed_limited", "range_limited", "contact_threshold", "release_threshold",
+                    "tare_wait",
+                    "pose_baseline_weight", "unloaded_residual_center",
+                    "torque_sample",
+                )},
                 "temperature": None if m is None else m.temperature,
             })
 
@@ -339,6 +314,9 @@ class AdmittanceRunner:
             "pose_dev_warn_counts": POSE_DEV_WARN,
             "config": self.cfg.model_dump(),
             "joints": joints,
+            "unloaded_baseline": {"count": len(poses), "busy": self._baseline_busy,
+                                  "status": self._baseline_status, "total": len(self.unloaded.poses),
+                                  "nearby": nearby},
             "elapsed": round(time.time() - self._t0, 1) if st.get("active") else 0.0,
         })
         return st
@@ -354,8 +332,10 @@ class AdmittanceRunner:
         frozen for the duration of a session, because adding a joint mid-run
         would start integrating from a velocity and goal that were never seeded.
         """
-        if self._state.get("active") and set(cfg.exclude) != set(self.cfg.exclude):
-            return ActionResult(ok=False, message="stop guiding before changing which joints move")
+        if self._task and not self._task.done():
+            if (set(cfg.exclude) != set(self.cfg.exclude) or cfg.tare != self.cfg.tare
+                    or cfg.pose_baseline != self.cfg.pose_baseline):
+                return ActionResult(ok=False, message="stop guiding before changing joints or baseline settings")
         self.cfg = cfg
         return ActionResult(ok=True, message="admittance gains updated")
 
@@ -367,6 +347,8 @@ class AdmittanceRunner:
             return ActionResult(ok=False, message="admittance guiding needs the serial backend")
         if self._task and not self._task.done():
             return ActionResult(ok=False, message="already guiding")
+        if self._baseline_busy:
+            return ActionResult(ok=False, message="unloaded pose capture is still running")
 
         joints = sorted(self._enabled_set())
         if not joints:
@@ -376,7 +358,7 @@ class AdmittanceRunner:
         st = be.status()
         if st.estop:
             return ActionResult(ok=False, message="estop engaged")
-        if not st.servo_enabled:
+        if not self._arm_powered(st):
             # Not a technicality: the whole scheme reads the servo's own drive
             # effort, and a limp servo has none. With torque off this measures
             # nothing and commands nothing.
@@ -392,12 +374,23 @@ class AdmittanceRunner:
             return ActionResult(ok=False, message="an identification sweep is running")
         if getattr(be, "_calib_active", False):
             return ActionResult(ok=False, message="calibration is active")
-        if self.mgr.latest is None:
+        snap = self.mgr.latest
+        if snap is None:
             return ActionResult(ok=False, message="no telemetry yet")
+        by = {m.name: m for m in snap.motors}
+        if reason := self._feedback_fault(joints, snap, by, time.time()):
+            return ActionResult(ok=False, message=reason)
+        calibration = self.mgr._calibration_snapshot()
+        for joint in joints:
+            if not _angular_scale(calibration.get(joint, {})):
+                return ActionResult(ok=False, message=f"{joint}: live encoder calibration unavailable")
+            spec = self.mgr.spec(joint)
+            if not dry_run and not spec.cmd_min <= by[joint].position <= spec.cmd_max:
+                return ActionResult(ok=False, message=f"{joint}: start pose outside command limits")
 
         self._abort = False
         self._abort_reason = None
-        self._task = asyncio.create_task(self._run(joints, bool(dry_run), bool(record)))
+        self._task = asyncio.create_task(self._run(joints, by, calibration, dry_run, record))
         return ActionResult(ok=True, message=("monitoring (no motion): " if dry_run
                                               else "guiding: ") + ", ".join(joints))
 
@@ -407,233 +400,575 @@ class AdmittanceRunner:
         self._abort = True
         return ActionResult(ok=True, message="stopping")
 
+    async def shutdown(self) -> None:
+        if self._task and not self._task.done():
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+    def _arm_calibration(self) -> dict:
+        calibration = self.mgr._calibration_snapshot()
+        return {j: calibration[j] for j in ARM_ORDER if j in calibration}
+
+    @staticmethod
+    def _load_frame(by, fallback_gravity, require_pair: bool):
+        arm = [by.get(j) for j in ARM_ORDER]
+        if all(m is not None and m.arm_load_pose is not None and m.load_sample_ts is not None for m in arm):
+            stamps = {m.load_sample_ts for m in arm}
+            pose_times = {m.arm_load_pose.timestamp for m in arm}
+            if len(stamps) == len(pose_times) == 1 and 0 <= next(iter(stamps)) - next(iter(pose_times)) <= 0.06:
+                sampled = {m.name: m.model_copy(update={
+                    "position": m.arm_load_pose.position, "velocity": m.arm_load_pose.velocity,
+                    "goal": m.arm_load_pose.goal, "position_sample_ts": m.arm_load_pose.timestamp,
+                }) for m in arm}
+                gravity = kinematics.gravity_torque({j: m.position for j, m in sampled.items()})
+                return {**by, **sampled}, gravity
+        if require_pair:
+            return None
+        return by, fallback_gravity
+
+    @staticmethod
+    def _pose_scales(calibration: dict) -> dict[str, float]:
+        scales = {j: _angular_scale(calibration.get(j, {})) for j in ARM_ORDER}
+        return scales if all(scales.values()) else {}
+
+    async def capture_unloaded_pose(self) -> ActionResult:
+        if not self.supported():
+            return ActionResult(ok=False, message="unloaded pose capture needs the serial backend")
+        if self._task and not self._task.done():
+            return ActionResult(ok=False, message="stop the guiding or Monitor session before recording")
+        if self._baseline_busy:
+            return ActionResult(ok=False, message="already recording an unloaded pose")
+        calibration = self._arm_calibration()
+        scales = self._pose_scales(calibration)
+        if not scales:
+            return ActionResult(ok=False, message="live arm encoder calibration is incomplete")
+        # Empty sweeps in this project show load increments of 4–8 register
+        # counts. Keep an eight-count floor rather than trusting a flat sample.
+        resolution = {j: max(0.02, 8 * abs(kinematics.torque_scale(j))) for j in self.guidable()}
+        if not resolution:
+            return ActionResult(ok=False, message="no arm joint has a gravity and load model")
+        self._baseline_busy = True
+        try:
+            result = await self._collect_unloaded_pose(calibration, scales, resolution)
+            self._baseline_status = result.message
+            return result
+        finally:
+            self._baseline_busy = False
+
+    async def _collect_unloaded_pose(self, calibration, scales, resolution) -> ActionResult:
+        mgr, be = self.mgr, self.mgr.backend
+        last = {m.name: m.load_sample_ts for m in mgr.latest.motors} if mgr.latest else {}
+        previous = max((ts for j, ts in last.items() if j in scales and ts is not None), default=0.)
+        samples = []
+        deadline = time.monotonic() + CAPTURE_TIMEOUT
+        self._baseline_status = "Waiting for a steady hands-off pose"
+        while time.monotonic() < deadline:
+            await asyncio.sleep(1.0 / LOOP_HZ)
+            status = be.status()
+            snap = mgr.latest
+            if status.estop or not self._arm_powered(status) or not status.comm_ok:
+                return ActionResult(ok=False, message="arm power or communication interrupted")
+            replay = mgr._replay_task and not mgr._replay_task.done()
+            if mgr._teaching or replay or mgr.ident.status().get("active") or getattr(be, "_calib_active", False):
+                return ActionResult(ok=False, message="arm is running another operation")
+            if self._arm_calibration() != calibration:
+                return ActionResult(ok=False, message="arm calibration changed during recording")
+            if snap is None:
+                continue
+            by = {m.name: m for m in snap.motors}
+            if reason := self._feedback_fault(scales, snap, by, time.time()):
+                return ActionResult(ok=False, message=reason)
+            stamps = [by[j].load_sample_ts for j in scales]
+            stamp = min(stamps)
+            if stamp <= previous or max(stamps) - stamp > 0.08:
+                continue
+            if stamp - previous > MAX_SAMPLE_GAP:
+                samples.clear()
+            previous = stamp
+            frame = self._load_frame(by, snap.gravity, getattr(be, "mode", "") == "serial")
+            if frame is None:
+                return ActionResult(ok=False, message="arm load has no matching encoder pose")
+            sampled, gravity = frame
+            residuals = self._load_residual(sampled.values(), gravity)
+            if any(residuals.get(j) is None or not math.isfinite(residuals[j]) for j in resolution):
+                return ActionResult(ok=False, message="gravity estimate unavailable")
+            samples.append(PoseSample(stamp, {j: sampled[j].position for j in scales},
+                                      {j: sampled[j].goal for j in scales}, residuals))
+            cutoff = stamp - CAPTURE_SECONDS
+            while len(samples) > CAPTURE_MIN_SAMPLES and samples[1].stamp <= cutoff:
+                samples.pop(0)
+            pose, self._baseline_status = make_pose(samples, calibration, scales, resolution)
+            if pose is not None:
+                try:
+                    self.unloaded.append(pose)
+                except OSError as error:
+                    mgr.log("error", f"admittance baseline save: {error}")
+                    return ActionResult(ok=False, message="could not save unloaded pose")
+                count = sum(item.calibration == calibration for item in self.unloaded.poses)
+                self._baseline_status = f"Saved pose {count} from {pose.samples} samples"
+                return ActionResult(ok=True, message=self._baseline_status)
+        return ActionResult(ok=False, message=f"no steady unloaded pose recorded: {self._baseline_status}")
+
     # --- the loop ------------------------------------------------------------
-    async def _run(self, joints: list[str], dry_run: bool, record: bool) -> None:
+    def _arm_powered(self, status) -> bool:
+        check = getattr(self.mgr.backend, "arm_torque_enabled", None)
+        return check() if check else status.servo_enabled
+
+    def _feedback_fault(self, joints, snap, by, now: float) -> str | None:
+        if not snap.status.connected or not snap.status.comm_ok or not _fresh(snap.ts, now, POSITION_MAX_AGE_S):
+            return "arm telemetry unavailable"
+        for j in joints:
+            m = by.get(j)
+            if m is None or not m.online or m.error or not _fresh(m.position_sample_ts, now, POSITION_MAX_AGE_S):
+                return f"{j}: stale or invalid position feedback"
+            if not _fresh(m.load_sample_ts, now, LOAD_MAX_AGE_S):
+                return f"{j}: stale or invalid load feedback"
+            if not all(math.isfinite(v) for v in (m.position, m.goal, m.velocity, m.current_signed)):
+                return f"{j}: non-finite motor feedback"
+        return None
+
+    async def _run(self, joints, start_motors, calibration, dry_run: bool, record: bool) -> None:
         mgr, be = self.mgr, self.mgr.backend
         self._t0 = time.time()
-        self._v = {j: 0.0 for j in joints}
-        self._hot = {j: 0.0 for j in joints}
-        self._bias_tau, self._bias_defl = {}, {}   # seeded on the first tick
+        started = time.monotonic()
+        self._tare = self.cfg.tare
+        self._baseline_cal = {j: calibration[j] for j in ARM_ORDER if j in calibration}
+        has_records = self.cfg.pose_baseline and any(p.calibration == self._baseline_cal for p in self.unloaded.poses)
+        self._baseline_scales = self._pose_scales(self._baseline_cal) if has_records else {}
+        self._axes = {j: JointState(
+            start_motors[j].position, _angular_scale(calibration[j]),
+            phase="taring" if self._tare else "holding", last_load_ts=start_motors[j].load_sample_ts,
+        ) for j in joints}
         self._live = {}
-        snap = mgr.latest
-        by = {m.name: m for m in snap.motors}
-        # Seed the goal from where the arm IS, not from the last command: the two
-        # differ after any move, and starting from a stale command would snap the
-        # joint there the moment guiding begins.
-        self._target = {j: by[j].position for j in joints if j in by}
-
         self._state = {"active": True, "dry_run": dry_run, "recording": record,
                        "joints": joints, "reason": None, "error": None}
         prev_rate = be.get_slew_rate("arm")
+        active_rate = prev_rate
         mgr._current_task = "admittance monitor" if dry_run else "admittance guiding"
-        mgr.log("info", f"admittance {'monitor' if dry_run else 'guiding'} started: "
-                        f"{', '.join(joints)}"
-                        + (" (recording)" if record else ""))
+        mgr.log("info", f"admittance started: {', '.join(joints)}")
         if record:
             mgr.start_recording()
 
         try:
+            if self._abort or not self._arm_powered(be.status()):
+                return
             if not dry_run:
-                # The loop already emits a rate-limited goal, so the software
-                # limiter only has to be loose enough not to fight it — but it
-                # stays on, as the backstop for a goal this loop gets wrong.
-                be.set_slew_rate("arm", max(2.0, self.cfg.max_speed * 2.0))
-
-            period = 1.0 / LOOP_HZ
-            t_prev = time.monotonic()
+                active_rate = min(prev_rate, self.cfg.max_speed) if prev_rate > 0 else self.cfg.max_speed
+                be.set_slew_rate("arm", active_rate)
+                self._hold_position(joints, start_motors)
+            t_prev = started
             while not self._abort:
-                await asyncio.sleep(period)
+                await asyncio.sleep(1.0 / LOOP_HZ)
+                if self._abort:
+                    break
                 now = time.monotonic()
                 dt = min(max(now - t_prev, 1e-3), 0.2)
                 t_prev = now
-
                 snap = mgr.latest
-                if snap is None:
-                    continue
-                if snap.status.estop:
-                    self._stop_with("estop engaged")
+                st = be.status()
+                if st.estop or not self._arm_powered(st):
+                    self._stop_with("estop engaged" if st.estop else "arm servos disabled")
                     break
-                if not snap.status.servo_enabled:
-                    self._stop_with("servos disabled")
-                    break
-
-                by = {m.name: m for m in snap.motors}
-                hot = [m.name for m in snap.motors
-                       if m.unit == "arm" and m.temperature >= self.cfg.temp_limit]
-                if hot:
-                    self._stop_with(f"servo over {self.cfg.temp_limit:.0f}C: {', '.join(hot)}")
+                if getattr(be, "_calib_active", False):
+                    self._stop_with("calibration started")
                     break
 
-                ext = self.external_torque(snap.motors)
-                stop_reason = self._step(joints, by, ext, dt, dry_run)
-                if stop_reason:
-                    self._stop_with(stop_reason)
+                by = {m.name: m for m in snap.motors} if snap else {}
+                sample_time = time.time()
+                reason = self._feedback_fault(joints, snap, by, sample_time) if snap else "arm telemetry unavailable"
+                if not reason and (not st.connected or not st.comm_ok):
+                    reason = "arm telemetry unavailable"
+                if not reason:
+                    live_cal = mgr._calibration_snapshot()
+                    if any(live_cal.get(j) != calibration[j] for j in self._baseline_scales.keys() | set(joints)):
+                        reason = "arm calibration changed"
+                if not reason and self._baseline_scales:
+                    for j in self._baseline_scales:
+                        m = by.get(j)
+                        if (m is None or not m.online or m.error or not math.isfinite(m.position)
+                                or not _fresh(m.position_sample_ts, sample_time, POSITION_MAX_AGE_S)):
+                            reason = f"{j}: position feedback required for the unloaded pose baseline"
+                            break
+                if not reason:
+                    hot = [m.name for m in by.values() if m.unit == "arm" and m.temperature >= self.cfg.temp_limit]
+                    if hot:
+                        reason = f"servo over {self.cfg.temp_limit:.0f}C: {', '.join(hot)}"
+                if not reason:
+                    if not dry_run:
+                        rate = min(prev_rate, self.cfg.max_speed) if prev_rate > 0 else self.cfg.max_speed
+                        if active_rate != rate:
+                            be.set_slew_rate("arm", rate)
+                            active_rate = rate
+                    frame = self._load_frame(by, snap.gravity, getattr(be, "mode", "") == "serial")
+                    if frame is None:
+                        reason = "arm load has no matching encoder pose"
+                    else:
+                        sampled, gravity = frame
+                        residuals = self._load_residual(sampled.values(), gravity)
+                        reason = self._step(joints, by, residuals, dt, dry_run, gravity, sampled=sampled)
+                if not reason and now - started > START_TARE_TIMEOUT_S and any(
+                    axis.phase == "taring" for axis in self._axes.values()
+                ):
+                    waiting = ", ".join(f"{j} ({live['tare_wait']})" for j, live in self._live.items()
+                                        if live.get("tare_wait"))
+                    reason = f"could not measure a steady unloaded starting pose: {waiting}"
+                if reason:
+                    self._stop_with(reason)
                     break
         except asyncio.CancelledError:
             self._abort_reason = self._abort_reason or "cancelled"
             raise
-        except Exception as e:
-            self._abort_reason = f"{type(e).__name__}: {e}"
+        except Exception as exc:
+            self._abort_reason = f"{type(exc).__name__}: {exc}"
             self._state["error"] = self._abort_reason
-            mgr.log("error", f"admittance: {e}")
+            mgr.log("error", f"admittance: {exc}")
         finally:
-            be.set_slew_rate("arm", None)
             if not dry_run:
-                # Hold where the arm ended up. Leaving the last integrated goal
-                # in place would let the residual lead pull the joint a little
-                # further after the session is over.
-                last = mgr.latest
-                if last is not None:
-                    for m in last.motors:
-                        if m.name in joints:
-                            mgr.command_joint(m.name, m.position)
+                try:
+                    st = be.status()
+                    if (not st.estop and self._abort_reason != "cancelled" and self._arm_powered(st)
+                            and not getattr(be, "_calib_active", False)):
+                        freeze = getattr(be, "freeze_arm_goals", None)
+                        if freeze:
+                            freeze(joints)
+                        last = mgr.latest
+                        if (last and st.connected and st.comm_ok and self._abort_reason != "arm calibration changed"
+                                and _fresh(last.ts, time.time(), POSITION_MAX_AGE_S)):
+                            by = {m.name: m for m in last.motors}
+                            now = time.time()
+                            if all(j in by and by[j].online and not by[j].error
+                                   and _fresh(by[j].position_sample_ts, now, POSITION_MAX_AGE_S) for j in joints):
+                                self._hold_position(joints, by)
+                except Exception as exc:
+                    mgr.log("error", f"admittance cleanup: {exc}")
+                finally:
+                    be.set_slew_rate("arm", prev_rate)
             if record:
                 mgr.stop_recording()
             mgr._current_task = None
-            self._state.update(active=False, reason=self._abort_reason)
+            self._state.update(active=False, recording=False, reason=self._abort_reason)
             self._live = {}
-            self._v = {j: 0.0 for j in joints}
-            mgr.log("info", f"admittance stopped"
-                            + (f" — {self._abort_reason}" if self._abort_reason else ""))
+            mgr.log("info", "admittance stopped")
 
-    def _step(self, joints, by, ext, dt: float, dry_run: bool) -> Optional[str]:
-        """One control tick. Returns a reason string to abort the session, or None."""
+    def _hold_position(self, joints, by) -> None:
         for j in joints:
-            m = by.get(j)
-            tau = ext.get(j)
-            if m is None or tau is None:
-                # A joint that has dropped off the bus reports nothing; freeze it
-                # rather than integrate the last value forward.
-                self._v[j] = 0.0
-                continue
-            tune = self._tune(j, self._tau_g.get(j))
-            defl = m.position - m.goal
-
-            # AUTO-TARE. Both channels have a large, pose-dependent resting
-            # value that is not a hand:
-            #
-            #   drive       at rest the servo spends nothing, so tau_ext = tau_g
-            #               exactly -- the friction holding gravity, measured at
-            #               -2.72 N*m with tau_drive reading a flat 0.000. A
-            #               perfect gravity model does not shrink this by one
-            #               newton-metre; it only makes it the right number.
-            #   deflection  the servo sags under load. shoulder_yaw carries every
-            #               distal link, sags past the deadband, and the channel
-            #               read that as a push and walked the arm down.
-            #
-            # So learn each resting value and subtract it. The band then only has
-            # to cover the CHANGE a hand makes, which is what lets it be narrow.
-            #
-            # Frozen while the joint moves: a baseline that kept adapting would
-            # absorb a sustained push within a couple of time constants and the
-            # guiding would die under the operator's hand.
-            if j not in self._bias_tau:
-                self._bias_tau[j], self._bias_defl[j] = tau, defl   # seed, do not ramp
-            idle = abs(m.velocity) < IDLE_QD and abs(self._v[j]) < IDLE_V
-            if self.cfg.tare and idle:
-                w = min(1.0, dt / max(0.05, self.cfg.tare_tau_s))
-                self._bias_tau[j] += (tau - self._bias_tau[j]) * w
-                self._bias_defl[j] += (defl - self._bias_defl[j]) * w
-            if self.cfg.tare:
-                tau = tau - self._bias_tau[j]
-                defl = defl - self._bias_defl[j]
-
-            # How much the drive channel is still trusted. See CHANNEL 1 below:
-            # its baseline goes stale the instant the pose starts changing, so it
-            # fades out as the joint picks up speed. The abort guard is scaled by
-            # the same weight -- a residual the loop is no longer acting on must
-            # not be able to stop the session either.
-            speed = max(abs(m.velocity), abs(self._v[j]))
-            drive_w = 1.0 - min(1.0, max(0.0, (speed - IDLE_QD) / max(1e-6, TORQUE_FADE)))
-
-            # Runaway guard. A brief spike is a knock, not a runaway, so it has
-            # to persist — but the threshold is well above anything guiding
-            # produces, so persisting means something is wrong.
-            if abs(tau) * drive_w > tune["abort"]:
-                self._hot[j] += dt
-                if self._hot[j] > self.cfg.abort_hold_s:
-                    return (f"{j} external torque {tau:+.2f} N*m over "
-                            f"{tune['abort']:.2f} for {self.cfg.abort_hold_s:.1f}s")
-            else:
-                self._hot[j] = 0.0
-
-            # CHANNEL 1 -- drive, and ONLY while the joint is essentially still.
-            #
-            # Its tare baseline is frozen during motion (it has to be, or a
-            # sustained push would be absorbed into it), and a frozen baseline
-            # goes stale the moment the pose changes:
-            #
-            #   tau_tared = [tau_g(now) - tau_g(at tare)] - tau_drive
-            #
-            # The bracket is a pose difference, worth whole newton-metres on a
-            # joint like shoulder_yaw. It grows as the joint travels, and it
-            # drives the joint further -- positive feedback with no bound but the
-            # leash. On the arm it walked shoulder_yaw down and cooked it to the
-            # 50 C cutout.
-            #
-            # The deflection channel has no such path: the target chases the
-            # deflection, so following shrinks the very signal that caused it,
-            # and a stale sag baseline is wrong by at most the sag itself (half a
-            # unit, measured). So hand over to it as soon as anything moves.
-            eff = math.copysign(max(0.0, abs(tau) - tune["deadband"]), tau) * drive_w
-
-            # CHANNEL 2 -- deflection. The drive channel has a blind spot, and it
-            # is the common case: at rest the friction is already spending itself
-            # holding gravity, so the joint comes loose as soon as the hand adds
-            # |tau_g| - mu in the direction gravity pulls -- 0.24 N*m on
-            # shoulder_yaw -- and once it is moving the friction flips sign and
-            # tau_ext lands back INSIDE the band. Pushing then makes the reading
-            # smaller, not bigger, and the joint moves 2.4 units with nothing
-            # detected. Measured, not hypothesised.
-            #
-            # Where the drive says nothing, position says plenty: the servo holds
-            # a goal, so a joint displaced from it was displaced by something, and
-            # the servo's own restoring drive is too weak to be that something
-            # (4.4 units of deflection bought 0.37 N*m). Standing error at rest
-            # never passed 0.49 units against hand pushes of 1.3-4.4, so the two
-            # separate cleanly.
-            #
-            # Scaled per joint so one DEFLECT_REF of deflection is worth one
-            # deadband of torque -- a heavy joint needs a heavier push either way.
-            # Self-limiting: the target chases the deflection, so it shrinks as the
-            # target catches up, and stops when the hand does.
-            defl_db = math.copysign(max(0.0, abs(defl) - self.cfg.deflect_deadband), defl)
-            tau_pos = defl_db * (tune["deadband"] / DEFLECT_REF) * self.cfg.position_gain
-            eff += tau_pos
-            v = self._v[j] + dt * (eff * self.cfg.direction - tune["damping"] * self._v[j]) / max(1e-4, tune["mass"])
-            v = max(-self.cfg.max_speed, min(self.cfg.max_speed, v))
-
             spec = self.mgr.spec(j)
-            lo = spec.cmd_min + EDGE_MARGIN
-            hi = spec.cmd_max - EDGE_MARGIN
-            target = self._target.get(j, m.position) + v * dt
+            position = by[j].position
+            if spec.cmd_min <= position <= spec.cmd_max:
+                self.mgr.command_joint(j, position)
 
-            # LEASH: the goal may not run away from where the arm actually is.
-            leashed = False
-            lead_lo, lead_hi = m.position - self.cfg.max_lead, m.position + self.cfg.max_lead
-            if target < lead_lo or target > lead_hi:
-                target = max(lead_lo, min(lead_hi, target))
-                leashed = True
-            if target < lo or target > hi:
-                target = max(lo, min(hi, target))
-                leashed = True
-            if leashed:
-                # Bleed the integrator while it is held back, or it winds up and
-                # the joint lurches the moment the clamp releases.
-                v *= 0.5
+    def _tare_window_status(self, axis: JointState, deadband: float) -> str | None:
+        samples = axis.tare_samples
+        if len(samples) < 3 or samples[-1].time - samples[0].time < START_TARE_S:
+            return "collecting fresh load samples"
 
-            self._v[j] = v
-            self._target[j] = target
-            self._live[j] = {"v": v, "target": round(target, 2),
-                             "lead": round(target - m.position, 2), "leashed": leashed,
-                             "deflection": round(defl, 2), "tau_pos": round(tau_pos, 3),
-                             "tau_tared": round(tau, 3), "drive_w": round(drive_w, 2),
-                             "bias_tau": round(self._bias_tau.get(j, 0.0), 3),
-                             "bias_defl": round(self._bias_defl.get(j, 0.0), 2),
-                             "tau_drive_eff": round(eff - tau_pos, 3)}
-            if not dry_run:
-                self.mgr.command_joint(j, target)
+        positions = [s.position for s in samples]
+        goals = [s.goal for s in samples]
+        torque = [s.torque for s in samples]
+        # Work in encoder resolution. Differentiation can produce a large
+        # velocity spike from one count of jitter on a narrow calibration span.
+        count_step = axis.encoder_step
+        if max(goals) - min(goals) > max(0.2, 2 * count_step):
+            return "servo target changing"
+        midpoint = len(positions) // 2
+        shift = abs(median(positions[:midpoint]) - median(positions[midpoint:]))
+        if max(positions) - min(positions) > max(0.3, 4.1 * count_step) or shift > max(0.12, 2.1 * count_step):
+            return "joint still moving"
+        allowance = min(START_TARE_MAX_OFFSET, self.cfg.max_lead)
+        if max(abs(position - axis.reference) for position in positions) > allowance:
+            return "displaced from start pose"
+        if (abs(median(torque[:midpoint]) - median(torque[midpoint:])) > deadband
+                or abs(torque[-1] - median(torque)) > 2 * deadband):
+            return "servo load changing"
         return None
+
+    def _step(self, joints, by, residuals, dt: float, dry_run: bool, gravity, sampled=None) -> str | None:
+        """Process fresh load observations and issue one set of bounded goals."""
+        if any(residuals.get(j) is None or not math.isfinite(residuals[j]) for j in joints):
+            return "external torque estimate unavailable"
+        acquiring = any(axis.phase == "taring" for axis in self._axes.values())
+        all_holding = all(axis.phase == "holding" for axis in self._axes.values()) and all(
+            abs(by[j].position - self._axes[j].reference) <= REFERENCE_POSITION_TOL
+            and abs(self._axes[j].x / self._axes[j].rad_per_unit) <= REFERENCE_TARGET_TOL
+            and abs(by[j].velocity) < IDLE_QD for j in joints
+        )
+        goals = {}
+        fresh_samples = {}
+        tare_waiting = {}
+        sampled = by if sampled is None else sampled
+        resting = self.unloaded.estimate({j: m.position for j, m in sampled.items()},
+                                         self._baseline_cal, self._baseline_scales) if self.cfg.pose_baseline else {}
+        for j in joints:
+            axis, m = self._axes[j], by[j]
+            observation = sampled[j]
+            residual = residuals[j]
+            gravity_torque = gravity.get(j)
+            estimate = resting.get(j)
+            bias, weight = self._stationary_baseline(axis, estimate)
+            # The baseline is gravity minus unloaded drive. Removing it gives
+            # the load the servo actually supports, even at a poor model pose.
+            support_load = gravity_torque - bias if gravity_torque is not None else None
+            stationary_anchor = bias
+            if gravity_torque is not None and axis.support_load_at_start is not None:
+                reference_residual = gravity_torque - axis.support_load_at_start
+                stationary_anchor += (1 - weight) * (reference_residual - bias)
+            tune = self._tune(j, support_load)
+            if weight:
+                measured_width = max(0.02, self.cfg.deadband_scale * estimate.width)
+                tune["stationary_band"] = (1 - weight) * tune["deadband"] + weight * measured_width
+            defl = observation.position - observation.goal
+            ts = observation.load_sample_ts
+            if ts is not None and (axis.last_load_ts is None or ts > axis.last_load_ts):
+                sample_dt = 0.0 if axis.last_load_ts is None else ts - axis.last_load_ts
+                axis.last_load_ts = ts
+                previous_position = axis.last_load_position
+                axis.last_load_position = observation.position
+                axis.torque_sample = {
+                    "load_timestamp": ts, "position_timestamp": observation.position_sample_ts,
+                    "position": observation.position, "velocity": observation.velocity,
+                    "servo_goal": observation.goal, "signed_load": observation.current_signed,
+                    "current_readback": observation.current,
+                    "tau_gravity": gravity_torque,
+                    "support_load": support_load,
+                    "kinetic_friction": tune["kinetic"],
+                    "tau_drive": None if gravity_torque is None else round(gravity_torque - residual, 4),
+                    "raw_residual": residual,
+                }
+                if acquiring:
+                    if sample_dt > START_TARE_MAX_GAP_S:
+                        axis.tare_samples.clear()
+                    drive = gravity_torque - residual if gravity_torque is not None else None
+                    axis.tare_samples.append(TareSample(ts, observation.position, observation.goal, residual, drive))
+                    cutoff = ts - START_TARE_S
+                    while len(axis.tare_samples) > 3 and axis.tare_samples[1].time <= cutoff:
+                        axis.tare_samples.pop(0)
+                else:
+                    reason = self._observe_contact(j, axis, observation, residual, defl, tune, ts,
+                                                   previous_position, bias, stationary_anchor)
+                    if reason:
+                        return reason
+                    fresh_samples[j] = ts, sample_dt, residual, defl, tune["deadband"]
+            if acquiring:
+                tare_waiting[j] = self._tare_window_status(axis, tune["deadband"])
+                goal = axis.reference
+                leashed = speed_limited = range_limited = False
+            else:
+                goal, leashed, speed_limited, range_limited = self._integrate(axis, m, tune, dt, self.mgr.spec(j))
+                if goal is None:
+                    return f"{j}: measured position outside command leash"
+            spring = self._return_stiffness(axis, tune)
+            self._live[j] = {
+                "phase": axis.phase, "reference": round(axis.reference, 3),
+                "tare_wait": tare_waiting.get(j),
+                "reference_error": round(m.position - axis.reference, 3),
+                "displacement_rad": round(axis.x, 5), "velocity_rad_s": round(axis.v, 5),
+                "spring_torque": round(-spring * axis.x, 4), "stiffness_N_m_rad": round(spring, 4),
+                "dt_s": round(dt, 4), "v": axis.v / axis.rad_per_unit,
+                "target": round(goal, 3), "lead": round(goal - m.position, 3),
+                "leashed": leashed, "speed_limited": speed_limited, "range_limited": range_limited,
+                "deflection": round(defl - (axis.bias_defl if self._tare else 0), 3),
+                "tau_tared": round(axis.tau, 4) if not acquiring and (self._tare or weight > 0) else None,
+                "tau_input": round(self._input_torque(axis, tune), 4),
+                "drive_w": 1.0, "friction_model_weight": round(axis.moving_weight, 3),
+                "contact_threshold": round(self._contact_band(axis, tune), 4),
+                "release_threshold": round(RELEASE_RATIO * self._contact_band(axis, tune), 4),
+                "bias_tau": round(axis.bias_tau, 4), "bias_defl": round(axis.bias_defl, 3),
+                "pose_baseline_weight": round(weight, 3), "unloaded_residual_center": round(bias, 4),
+                "torque_sample": axis.torque_sample,
+            }
+            goals[j] = goal
+
+        if acquiring:
+            if any(tare_waiting.values()):
+                return None
+            for j, axis in self._axes.items():
+                axis.bias_tau = median(sample.torque for sample in axis.tare_samples)
+                support_loads = [s.support_load for s in axis.tare_samples if s.support_load is not None]
+                axis.support_load_at_start = median(support_loads) if support_loads else None
+                axis.bias_defl = median(sample.position - sample.goal for sample in axis.tare_samples)
+                axis.tare_goal = median(sample.goal for sample in axis.tare_samples)
+                sample = resting.get(j)
+                if sample and sample.weight >= 0.5 and abs(axis.bias_tau - sample.center) <= max(
+                        2 * sample.width, self._tune(j, gravity.get(j))["deadband"]):
+                    axis.baseline_at_start = sample.center
+                axis.tare_samples.clear()
+                axis.phase = "holding"
+        elif self._tare:
+            all_quiet = all_holding and all(axis.phase == "holding" and axis.contact_since is None
+                                             for axis in self._axes.values())
+            for j, axis in self._axes.items():
+                if not all_quiet:
+                    axis.quiet_since = None
+                elif j in fresh_samples:
+                    self._adapt_tare(axis, *fresh_samples[j])
+        if not dry_run:
+            for j, goal in goals.items():
+                self.mgr.command_joint(j, goal)
+        return None
+
+    def _stationary_baseline(self, axis, estimate) -> tuple[float, float]:
+        bias = axis.bias_tau if self._tare else 0.0
+        if estimate and (not self._tare or axis.baseline_at_start is not None):
+            anchor = axis.baseline_at_start if self._tare else 0.0
+            return bias + estimate.weight * (estimate.center - anchor), estimate.weight
+        return bias, 0.0
+
+    def _observe_contact(self, name, axis, motor, residual, defl, tune, ts,
+                         previous_position, bias, stationary_anchor):
+        # Empty sweeps show that signed load falls during increasing raw encoder travel.
+        # A positive push increases signed load by reducing the drive required to move
+        # in that direction. Convert gravity-minus-load residuals to push coordinates.
+        quiet_goal = abs(axis.v / axis.rad_per_unit) < IDLE_V
+        velocity = motor.velocity
+        rest_goal = axis.tare_goal if axis.tare_goal is not None else axis.reference
+        if (quiet_goal and axis.phase == "holding" and previous_position is not None
+                and abs(motor.goal - rest_goal) <= max(0.2, 2 * axis.encoder_step)
+                and abs(motor.position - previous_position) <= 1.1 * axis.encoder_step):
+            velocity = 0.0
+        axis.moving_weight = min(1.0, abs(velocity) / IDLE_QD)
+        velocity_raw = velocity * axis.rad_per_unit
+        friction = math.copysign(tune["kinetic"], velocity_raw) if velocity_raw else 0.0
+        # A stationary tare can include a gravity-model offset. Attribute only
+        # the friction-sized part to stiction when switching to moving friction.
+        stiction = math.copysign(min(abs(bias), tune["kinetic"]), bias)
+        moving_center = bias - stiction + friction
+        stationary_residual = bias - residual
+        blended_center = bias + axis.moving_weight * (moving_center - bias)
+        # A push must agree in direction across the plausible unloaded models.
+        # Model corrections can explain a residual, but cannot generate a push.
+        lower = min(bias, blended_center, stationary_anchor) - residual
+        upper = max(bias, blended_center, stationary_anchor) - residual
+        axis.tau = max(0.0, lower) + min(0.0, upper)
+        band = self._contact_band(axis, tune)
+        axis.torque_sample.update({
+            "phase": axis.phase,
+            "unloaded_residual_center": round(bias, 4),
+            "moving_residual_center": round(moving_center, 4),
+            "reference_residual_center": round(stationary_anchor, 4),
+            "stationary_residual": round(stationary_residual, 4),
+            "motion_correction": round(stationary_residual - axis.tau, 4),
+            "corrected_residual": round(axis.tau, 4),
+            "contact_threshold": round(band, 4),
+            "abort_threshold": round(tune["abort"], 4),
+        })
+        axis.recent_load_samples.append(axis.torque_sample)
+        magnitude = abs(axis.tau)
+        corrected_defl = (defl - (axis.bias_defl if self._tare else 0)) * axis.rad_per_unit
+        evidence = (axis.phase == "holding" and quiet_goal and self.cfg.position_gain > 0
+                    and abs(corrected_defl) * self.cfg.position_gain > self.cfg.deflect_deadband * abs(axis.rad_per_unit)
+                    and corrected_defl * axis.tau > 0)
+        contact_signal = magnitude > band or (evidence and magnitude > 0.75 * band)
+
+        if magnitude > tune["abort"]:
+            if axis.overload_since is None:
+                axis.overload_since = ts
+            if ts - axis.overload_since >= self.cfg.abort_hold_s:
+                self._state["last_overload"] = {
+                    "joint": name,
+                    "since": axis.overload_since,
+                    "samples": list(axis.recent_load_samples),
+                }
+                return f"{name}: estimated external torque {axis.tau:+.2f} N*m over {tune['abort']:.2f}"
+        else:
+            axis.overload_since = None
+
+        if axis.phase == "contact":
+            if magnitude <= RELEASE_RATIO * band:
+                if axis.release_since is None:
+                    axis.release_since = ts
+                if ts - axis.release_since >= CONTACT_OFF_S:
+                    axis.phase = "returning"
+                    axis.release_since = None
+            else:
+                axis.release_since = None
+        elif contact_signal:
+            if axis.contact_since is None:
+                axis.contact_since = ts
+            if ts - axis.contact_since >= CONTACT_ON_S:
+                axis.phase = "contact"
+                axis.contact_since = None
+        else:
+            axis.contact_since = None
+
+        return None
+
+    def _adapt_tare(self, axis, ts, sample_dt, tau, defl, band):
+        # Adapt only near the held reference, after quiet samples across the arm.
+        if (abs(axis.v / axis.rad_per_unit) < IDLE_V and abs(axis.tau) < 0.25 * band
+                and abs(defl - axis.bias_defl) < self.cfg.deflect_deadband):
+            if axis.quiet_since is None:
+                axis.quiet_since = ts
+            if ts - axis.quiet_since >= QUIET_TARE_S:
+                w = -math.expm1(-sample_dt / self.cfg.tare_tau_s)
+                axis.bias_tau += w * (tau - axis.bias_tau)
+                axis.bias_defl += w * (defl - axis.bias_defl)
+                gravity = axis.torque_sample.get("tau_gravity")
+                if gravity is not None:
+                    axis.support_load_at_start = gravity - axis.bias_tau
+        else:
+            axis.quiet_since = None
+
+    def _input_torque(self, axis, tune) -> float:
+        if axis.phase != "contact":
+            return 0.0
+        return math.copysign(
+            max(0.0, abs(axis.tau) - self._contact_band(axis, tune)), axis.tau)
+
+    def _return_stiffness(self, axis, tune) -> float:
+        if axis.phase == "returning" and axis.contact_since is None:
+            return tune["stiffness"] / abs(axis.rad_per_unit)
+        return 0.0
+
+    def _contact_band(self, axis, tune) -> float:
+        # Keep torque sensing active while moving and allow for errors in the
+        # kinetic-friction estimate. Empty shoulder/elbow sweeps bound this term.
+        stationary = tune.get("stationary_band", tune["deadband"])
+        moving = tune["deadband"] + tune["kinetic"]
+        return (1 - axis.moving_weight) * stationary + axis.moving_weight * moving
+
+    def _integrate(self, axis, motor, tune, dt, spec):
+        # Keep the exact accepted start pose reachable, including at a margin.
+        margin = min(EDGE_MARGIN, (spec.cmd_max - spec.cmd_min) / 2)
+        lo = max(spec.cmd_min, min(spec.cmd_min + margin, axis.reference))
+        hi = min(spec.cmd_max, max(spec.cmd_max - margin, axis.reference))
+        lead_lo = max(lo, motor.position - self.cfg.max_lead)
+        lead_hi = min(hi, motor.position + self.cfg.max_lead)
+        if lead_lo > lead_hi or not spec.cmd_min <= axis.reference <= spec.cmd_max:
+            return None, False, False, False
+        scale = abs(axis.rad_per_unit)
+        mass = max(1e-6, tune["mass"] / scale)
+        damping = tune["damping"] / scale
+        stiffness = self._return_stiffness(axis, tune)
+        push = self._input_torque(axis, tune)
+        cap = self.cfg.max_speed * scale
+        if axis.phase == "returning" and axis.contact_since is not None:
+            # No extra motion toward the operator while confirming a renewed push.
+            v = 0.0
+        else:
+            # Backward Euler for the damped spring, stable across control jitter.
+            initial_v = 0.0 if axis.phase == "contact" and axis.v * push <= 0 else axis.v
+            v = (mass * initial_v + dt * (push - stiffness * axis.x)) / (
+                mass + dt * damping + dt * dt * stiffness)
+        speed_limited = abs(v) > cap
+        v = max(-cap, min(cap, v))
+        target = axis.reference + (axis.x + v * dt) / axis.rad_per_unit
+        if (axis.phase == "returning" and axis.contact_since is None
+                and abs(axis.x / axis.rad_per_unit) <= min(REFERENCE_TARGET_TOL, self.cfg.max_speed * dt)
+                and abs(v / axis.rad_per_unit) < IDLE_V):
+            target = axis.reference
+            v = 0.0
+        goal = max(lead_lo, min(lead_hi, target))
+        range_limited = not lo <= target <= hi
+        leashed = abs(target - motor.position) > self.cfg.max_lead
+        if goal != target and (target - goal) * (v / axis.rad_per_unit) > 0:
+            v = 0.0
+        axis.x = (goal - axis.reference) * axis.rad_per_unit
+        axis.v = v
+        if (axis.phase == "returning" and goal == axis.reference and v == 0.0
+                and abs(motor.position - axis.reference) <= REFERENCE_POSITION_TOL
+                and abs(motor.velocity) < IDLE_QD):
+            axis.phase = "holding"
+        return goal, leashed, speed_limited, range_limited
 
     def _stop_with(self, reason: str) -> None:
         self._abort_reason = reason
